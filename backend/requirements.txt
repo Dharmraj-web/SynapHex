@@ -16,3 +16,4 @@ google-genai
 tenacity
 ddgs
 beautifulsoup4
+langgraph
