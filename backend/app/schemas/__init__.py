@@ -4,6 +4,12 @@ from app.schemas.auth import (
     RegisterRequest,
     UserResponse,
 )
+from app.schemas.document import (
+    AskDocumentRequest,
+    AskDocumentResponse,
+    ChunkReferenceResponse,
+    DocumentResponse,
+)
 from app.schemas.project import ProjectCreate, ProjectResponse
 
 __all__ = [
@@ -13,4 +19,8 @@ __all__ = [
     "AuthResponse",
     "ProjectCreate",
     "ProjectResponse",
+    "DocumentResponse",
+    "AskDocumentRequest",
+    "AskDocumentResponse",
+    "ChunkReferenceResponse",
 ]

@@ -17,3 +17,6 @@ tenacity
 ddgs
 beautifulsoup4
 langgraph
+pypdf
+python-docx
+python-multipart
