@@ -13,7 +13,7 @@ import {
   Sparkles,
 } from 'lucide-react'
 import { AgentMonitor } from '../components/AgentMonitor'
-import { API_BASE_URL, apiRequest } from '../lib/api'
+import { API_BASE_URL, TOKEN_STORAGE_KEY, apiRequest } from '../lib/api'
 import type {
   AgentExecution,
   ResearchFinding,
@@ -36,6 +36,7 @@ interface ProjectPayloadResponse {
   title?: string
   query?: string
   status: ResearchStatus
+  error_message?: string | null
   executions?: AgentExecution[]
   sources?: ResearchSource[]
   findings?: ResearchFinding[]
@@ -61,7 +62,7 @@ export function WorkspacePage() {
   const [executions, setExecutions] = useState<AgentExecution[]>([])
   const [sources, setSources] = useState<ResearchSource[]>([])
   const [findings, setFindings] = useState<ResearchFinding[]>([])
-  const [activityFeed, setActivityFeed] = useState<ActivityEvent[]>([])
+  const [activityLog, setActivityLog] = useState<ActivityEvent[]>([])
   const [activeTab, setActiveTab] = useState<WorkspaceTab>('activity')
 
   const [isLaunching, setIsLaunching] = useState(false)
@@ -69,6 +70,7 @@ export function WorkspacePage() {
   const [error, setError] = useState<string | null>(null)
 
   const streamRef = useRef<EventSource | null>(null)
+  const seenExecutionKeysRef = useRef<Set<string>>(new Set())
 
   const closeStream = useCallback(() => {
     if (streamRef.current) {
@@ -78,12 +80,12 @@ export function WorkspacePage() {
     setIsStreamConnected(false)
   }, [])
 
-  // Helper stub for Phase 8 SSE integration
   const connectToProjectStream = useCallback(
     (projectId: string) => {
       closeStream()
 
-      const streamUrl = `${API_BASE_URL}/api/v1/projects/${encodeURIComponent(projectId)}/stream`
+      const token = localStorage.getItem(TOKEN_STORAGE_KEY) || ''
+      const streamUrl = `${API_BASE_URL}/api/v1/projects/${encodeURIComponent(projectId)}/stream?token=${encodeURIComponent(token)}`
       const eventSource = new EventSource(streamUrl)
       streamRef.current = eventSource
 
@@ -96,17 +98,48 @@ export function WorkspacePage() {
           const parsed = JSON.parse(event.data) as {
             type?: string
             status?: ResearchStatus
+            error_message?: string | null
+            executions?: AgentExecution[]
             execution?: AgentExecution
+            sources?: ResearchSource[]
             source?: ResearchSource
+            findings?: ResearchFinding[]
             finding?: ResearchFinding
             message?: string
             agent_name?: string
           }
 
+          if (parsed.type === 'heartbeat') {
+            return
+          }
+
           if (parsed.status) {
             setProjectStatus(parsed.status)
           }
-          if (parsed.execution) {
+
+          if (parsed.status === 'failed' && parsed.error_message) {
+            setError(parsed.error_message)
+          }
+
+          if (Array.isArray(parsed.executions)) {
+            setExecutions(parsed.executions)
+            const newEvents: ActivityEvent[] = []
+            for (const exec of parsed.executions) {
+              const key = `${exec.id}:${exec.status}:${exec.tasks_completed}`
+              if (!seenExecutionKeysRef.current.has(key)) {
+                seenExecutionKeysRef.current.add(key)
+                newEvents.push({
+                  id: `${exec.id}-${exec.status}-${Date.now()}`,
+                  timestamp: exec.completed_at || exec.started_at || new Date().toISOString(),
+                  agent_name: exec.agent_name,
+                  message: `Status: ${exec.status} (${exec.tasks_completed} tasks${exec.duration_ms != null ? `, ${exec.duration_ms} ms` : ''})`,
+                })
+              }
+            }
+            if (newEvents.length > 0) {
+              setActivityLog((prev) => [...newEvents.reverse(), ...prev])
+            }
+          } else if (parsed.execution) {
             const incoming = parsed.execution
             setExecutions((prev) => {
               const idx = prev.findIndex((item) => item.id === incoming.id)
@@ -118,7 +151,10 @@ export function WorkspacePage() {
               return [...prev, incoming]
             })
           }
-          if (parsed.source) {
+
+          if (Array.isArray(parsed.sources)) {
+            setSources(parsed.sources)
+          } else if (parsed.source) {
             const incomingSource = parsed.source
             setSources((prev) =>
               prev.some((s) => s.id === incomingSource.id)
@@ -126,7 +162,10 @@ export function WorkspacePage() {
                 : [...prev, incomingSource],
             )
           }
-          if (parsed.finding) {
+
+          if (Array.isArray(parsed.findings)) {
+            setFindings(parsed.findings)
+          } else if (parsed.finding) {
             const incomingFinding = parsed.finding
             setFindings((prev) =>
               prev.some((f) => f.id === incomingFinding.id)
@@ -134,8 +173,9 @@ export function WorkspacePage() {
                 : [...prev, incomingFinding],
             )
           }
+
           if (parsed.message) {
-            setActivityFeed((prev) => [
+            setActivityLog((prev) => [
               {
                 id: `${Date.now()}-${prev.length}`,
                 timestamp: new Date().toISOString(),
@@ -145,20 +185,21 @@ export function WorkspacePage() {
               ...prev,
             ])
           }
+
+          if (parsed.status === 'completed' || parsed.status === 'failed') {
+            closeStream()
+          }
         } catch {
           // Ignore malformed keep-alive or non-JSON SSE frames
         }
       }
 
       eventSource.onerror = () => {
-        setIsStreamConnected(false)
-        eventSource.close()
-        streamRef.current = null
+        closeStream()
       }
 
       return () => {
-        eventSource.close()
-        setIsStreamConnected(false)
+        closeStream()
       }
     },
     [closeStream],
@@ -176,16 +217,26 @@ export function WorkspacePage() {
     let active = true
     async function loadProject(projectId: string) {
       setError(null)
+      seenExecutionKeysRef.current.clear()
       try {
-        const project = await apiRequest<ProjectPayloadResponse>(
-          `/api/v1/projects/${encodeURIComponent(projectId)}`,
-        )
+        const [project, execList, sourceList] = await Promise.all([
+          apiRequest<ProjectPayloadResponse>(
+            `/api/v1/projects/${encodeURIComponent(projectId)}`,
+          ),
+          apiRequest<AgentExecution[]>(
+            `/api/v1/projects/${encodeURIComponent(projectId)}/executions`,
+          ).catch(() => []),
+          apiRequest<ResearchSource[]>(
+            `/api/v1/projects/${encodeURIComponent(projectId)}/sources`,
+          ).catch(() => []),
+        ])
         if (!active) return
         setActiveProjectId(project.id)
         setProjectStatus(project.status)
+        if (project.error_message) setError(project.error_message)
         if (project.query) setQuery(project.query)
-        if (project.executions) setExecutions(project.executions)
-        if (project.sources) setSources(project.sources)
+        setExecutions(execList)
+        setSources(sourceList)
         if (project.findings) setFindings(project.findings)
 
         if (project.status !== 'completed' && project.status !== 'failed') {
@@ -211,6 +262,7 @@ export function WorkspacePage() {
   const handleLaunch = async (e: React.FormEvent<HTMLFormElement>) => {
     e.preventDefault()
     setError(null)
+    seenExecutionKeysRef.current.clear()
 
     const trimmedQuery = query.trim()
     if (!trimmedQuery) {
@@ -238,24 +290,29 @@ export function WorkspacePage() {
 
       setActiveProjectId(created.id)
       setProjectStatus(created.status)
-      setExecutions(created.executions ?? [])
-      setSources(created.sources ?? [])
-      setFindings(created.findings ?? [])
-      setActivityFeed([
+      setExecutions([])
+      setSources([])
+      setFindings([])
+      setActivityLog([
         {
           id: `init-${Date.now()}`,
           timestamp: new Date().toISOString(),
           agent_name: 'orchestrator',
-          message: `Investigation created (${created.id}). Waiting for SSE agent updates...`,
+          message: `Investigation created (${created.id}). Starting LangGraph pipeline...`,
         },
       ])
+
+      await apiRequest<{ project_id: string; status: string }>(
+        `/api/v1/projects/${encodeURIComponent(created.id)}/run`,
+        { method: 'POST' },
+      )
 
       connectToProjectStream(created.id)
     } catch (err) {
       setError(
         err instanceof Error
           ? err.message
-          : 'Unable to reach Synaphex backend API. Start the FastAPI server (Phase 3) to run investigations.',
+          : 'Unable to reach Synaphex backend API. Start the FastAPI server to run investigations.',
       )
     } finally {
       setIsLaunching(false)
@@ -284,11 +341,32 @@ export function WorkspacePage() {
             to={`/reports/${encodeURIComponent(activeProjectId)}`}
             className="clay-button-primary shrink-0"
           >
-            View Final Report
+            View Full Report
             <ArrowRight className="h-4 w-4" />
           </Link>
         )}
       </div>
+
+      {/* Prominent Completion Banner */}
+      {activeProjectId && projectStatus === 'completed' && (
+        <div className="glass-panel flex flex-col items-start justify-between gap-4 border border-[#0CA678]/30 bg-[#0CA678]/[0.06] p-5 sm:flex-row sm:items-center">
+          <div>
+            <p className="font-mono text-xs font-semibold uppercase tracking-wider text-[#0CA678]">
+              Investigation Complete
+            </p>
+            <p className="mt-1 text-sm font-medium text-[#1A202C]">
+              All six agents finished and generated your cited research report.
+            </p>
+          </div>
+          <Link
+            to={`/reports/${encodeURIComponent(activeProjectId)}`}
+            className="clay-button-primary shrink-0"
+          >
+            View Full Report
+            <ArrowRight className="h-4 w-4" />
+          </Link>
+        </div>
+      )}
 
       {/* Research Launcher */}
       <section className="clay-card p-6 sm:p-7">
@@ -344,7 +422,6 @@ export function WorkspacePage() {
 
           {/* Glass Configuration Strip */}
           <div className="glass-panel grid gap-4 !rounded-2xl p-4 sm:grid-cols-3 sm:items-center">
-            {/* Depth Selector */}
             <div>
               <span className="mb-1.5 block font-mono text-[11px] font-semibold uppercase tracking-wide text-[#4A5568]">
                 Research Depth
@@ -367,7 +444,6 @@ export function WorkspacePage() {
               </div>
             </div>
 
-            {/* Max Review Loops */}
             <div>
               <span className="mb-1.5 block font-mono text-[11px] font-semibold uppercase tracking-wide text-[#4A5568]">
                 Max Review Loops
@@ -390,7 +466,6 @@ export function WorkspacePage() {
               </div>
             </div>
 
-            {/* RAG Toggle */}
             <div className="flex items-center justify-between gap-3 rounded-xl border border-white/80 bg-white/75 px-3.5 py-2.5">
               <div className="flex items-center gap-2">
                 <Database className="h-4 w-4 text-[#3B5BDB]" />
@@ -421,7 +496,7 @@ export function WorkspacePage() {
 
           <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
             <p className="font-mono text-xs text-[#4A5568]">
-              Endpoint: <span className="text-[#1A202C]">POST /api/v1/projects</span>
+              Pipeline: <span className="text-[#1A202C]">POST /run + SSE /stream</span>
             </p>
             <button
               type="submit"
@@ -455,7 +530,7 @@ export function WorkspacePage() {
               {
                 id: 'activity',
                 label: 'Live Activity Feed',
-                count: activityFeed.length,
+                count: activityLog.length,
                 icon: Activity,
               },
               {
@@ -501,13 +576,12 @@ export function WorkspacePage() {
           })}
         </div>
 
-        {/* Tab Panels */}
         {activeTab === 'activity' &&
-          (activityFeed.length === 0 ? (
+          (activityLog.length === 0 ? (
             <EmptyTabState />
           ) : (
             <ul className="space-y-3">
-              {activityFeed.map((item) => (
+              {activityLog.map((item) => (
                 <li
                   key={item.id}
                   className="rounded-2xl border border-[#E2E8F0] bg-[#F8FAFC] px-4 py-3"
