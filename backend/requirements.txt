@@ -14,3 +14,5 @@ bcrypt
 email-validator
 google-genai
 tenacity
+ddgs
+beautifulsoup4

@@ -19,6 +19,7 @@ class Settings(BaseSettings):
     GEMINI_MODEL: str = "gemini-3.8-flash"
     GEMINI_EMBEDDING_MODEL: str = "gemini-embedding-001"
     LLM_MAX_CONCURRENCY: int = 2
+    TAVILY_API_KEY: str = ""
 
     @property
     def cors_origins_list(self) -> list[str]:
