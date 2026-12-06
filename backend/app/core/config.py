@@ -15,6 +15,10 @@ class Settings(BaseSettings):
     JWT_SECRET_KEY: str = "change-this-to-a-long-random-secret-key"
     JWT_ALGORITHM: str = "HS256"
     ACCESS_TOKEN_EXPIRE_MINUTES: int = 60
+    GEMINI_API_KEY: str = ""
+    GEMINI_MODEL: str = "gemini-3.8-flash"
+    GEMINI_EMBEDDING_MODEL: str = "gemini-embedding-001"
+    LLM_MAX_CONCURRENCY: int = 2
 
     @property
     def cors_origins_list(self) -> list[str]:

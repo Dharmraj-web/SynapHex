@@ -12,3 +12,5 @@ pytest
 PyJWT
 bcrypt
 email-validator
+google-genai
+tenacity
