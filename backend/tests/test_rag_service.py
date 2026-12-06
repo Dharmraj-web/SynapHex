@@ -1,14 +1,19 @@
 import asyncio
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 import uuid
 
 import pytest
 
+from app.core.config import settings
 from app.services.llm.base import LLMResponse
 from app.services.rag import pipeline as rag_pipeline
 from app.services.rag.chunker import chunk_text
-from app.services.rag.extractor import extract_text_from_bytes
+from app.services.rag.extractor import (
+    extract_text_from_bytes,
+    extract_text_from_path,
+)
 
 
 def test_extract_text_from_bytes_txt_and_unsupported_ext() -> None:
@@ -17,6 +22,16 @@ def test_extract_text_from_bytes_txt_and_unsupported_ext() -> None:
 
     with pytest.raises(ValueError, match="Unsupported file extension"):
         extract_text_from_bytes("archive.zip", b"12345")
+
+
+def test_max_upload_size_is_5_gb_and_extract_text_from_path(tmp_path: Path) -> None:
+    assert settings.MAX_UPLOAD_SIZE_BYTES == 5 * 1024 * 1024 * 1024
+
+    sample_file = tmp_path / "large_notes.txt"
+    sample_file.write_text("Streamed ingestion from temporary disk path.", encoding="utf-8")
+
+    extracted = extract_text_from_path("large_notes.txt", str(sample_file))
+    assert extracted == "Streamed ingestion from temporary disk path."
 
 
 def test_chunk_text_creates_overlapping_bounded_chunks() -> None:

@@ -58,12 +58,15 @@ interface AskDocumentResponse {
 }
 
 const ALLOWED_EXTENSIONS = ['.pdf', '.docx', '.txt'] as const
-const MAX_FILE_SIZE_BYTES = 10 * 1024 * 1024 // 10 MB
+const MAX_FILE_SIZE_BYTES = 5 * 1024 * 1024 * 1024 // 5 GB
 
 function formatFileSize(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`
-  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`
+  if (bytes < 1024 * 1024 * 1024) {
+    return `${(bytes / (1024 * 1024)).toFixed(2)} MB`
+  }
+  return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`
 }
 
 function getProcessingStatusClasses(status: DocumentProcessingStatus): string {
@@ -145,7 +148,7 @@ export function DocumentsPage() {
 
     if (file.size > MAX_FILE_SIZE_BYTES) {
       setUploadError(
-        `"${file.name}" exceeds the 10 MB limit (${formatFileSize(file.size)}).`,
+        `"${file.name}" exceeds the 5 GB limit (${formatFileSize(file.size)}).`,
       )
       return
     }
@@ -337,7 +340,7 @@ export function DocumentsPage() {
             Upload Reference Document
           </h2>
           <span className="font-mono text-xs text-[#4A5568]">
-            .pdf, .docx, .txt · Max 10 MB
+            .pdf, .docx, .txt · Max 5 GB
           </span>
         </div>
 

@@ -20,6 +20,7 @@ class Settings(BaseSettings):
     GEMINI_EMBEDDING_MODEL: str = "gemini-embedding-001"
     LLM_MAX_CONCURRENCY: int = 2
     TAVILY_API_KEY: str = ""
+    MAX_UPLOAD_SIZE_BYTES: int = 5 * 1024 * 1024 * 1024
 
     @property
     def cors_origins_list(self) -> list[str]:

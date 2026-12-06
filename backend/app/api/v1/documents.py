@@ -1,4 +1,6 @@
+import os
 from pathlib import Path
+import tempfile
 import uuid
 
 from fastapi import (
@@ -15,6 +17,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.api.deps import get_current_user
+from app.core.config import settings
 from app.core.database import get_db
 from app.models.document import Document
 from app.models.user import User
@@ -23,13 +26,15 @@ from app.schemas.document import (
     AskDocumentResponse,
     DocumentResponse,
 )
-from app.services.rag import answer_document_question, ingest_document
+from app.services.rag import (
+    answer_document_question,
+    ingest_document_from_path,
+)
 
 router = APIRouter()
 
 ALLOWED_EXTENSIONS = {".pdf", ".docx", ".txt"}
-MAX_UPLOAD_BYTES = 10 * 1024 * 1024  # 10 MB
-UPLOAD_ROOT = Path(__file__).resolve().parents[3] / "uploads"
+STREAM_CHUNK_SIZE = 1024 * 1024  # 1 MB
 
 
 def _get_user_document_or_404(
@@ -62,7 +67,7 @@ async def upload_document(
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> Document:
-    """Upload a PDF, DOCX, or TXT file and schedule pgvector ingestion."""
+    """Stream an uploaded PDF, DOCX, or TXT file to disk and schedule RAG ingestion."""
     raw_filename = Path(file.filename or "").name.strip()
     if not raw_filename:
         raise HTTPException(
@@ -77,39 +82,72 @@ async def upload_document(
             detail=f"Unsupported file type '{ext}'. Allowed types: .pdf, .docx, .txt.",
         )
 
-    content = await file.read()
-    if not content:
+    temp_path = ""
+    total_bytes = 0
+    tmp_file = tempfile.NamedTemporaryFile(delete=False, suffix=ext)
+    temp_path = tmp_file.name
+
+    try:
+        while True:
+            chunk = await file.read(STREAM_CHUNK_SIZE)
+            if not chunk:
+                break
+            total_bytes += len(chunk)
+            if total_bytes > settings.MAX_UPLOAD_SIZE_BYTES:
+                tmp_file.close()
+                if os.path.exists(temp_path):
+                    os.remove(temp_path)
+                raise HTTPException(
+                    status_code=status.HTTP_413_CONTENT_TOO_LARGE,
+                    detail="File exceeds the 5 GB maximum upload limit.",
+                )
+            tmp_file.write(chunk)
+    except HTTPException:
+        raise
+    except Exception:
+        tmp_file.close()
+        if temp_path and os.path.exists(temp_path):
+            os.remove(temp_path)
+        raise
+    finally:
+        if not tmp_file.closed:
+            tmp_file.close()
+
+    if total_bytes == 0:
+        if os.path.exists(temp_path):
+            os.remove(temp_path)
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Uploaded file is empty.",
         )
 
-    if len(content) > MAX_UPLOAD_BYTES:
-        raise HTTPException(
-            status_code=status.HTTP_413_CONTENT_TOO_LARGE,
-            detail="File size exceeds the 10 MB limit.",
-        )
-
     doc_id = uuid.uuid4()
-    user_dir = UPLOAD_ROOT / str(current_user.id)
-    user_dir.mkdir(parents=True, exist_ok=True)
-    disk_path = user_dir / f"{doc_id}{ext}"
-    disk_path.write_bytes(content)
-
     doc = Document(
         id=doc_id,
         user_id=current_user.id,
         filename=raw_filename[:255],
         file_type=ext.lstrip("."),
-        file_size_bytes=len(content),
-        storage_path=str(disk_path),
+        file_size_bytes=total_bytes,
+        storage_path=temp_path,
         processing_status="pending",
     )
-    db.add(doc)
-    db.commit()
-    db.refresh(doc)
 
-    background_tasks.add_task(ingest_document, doc.id, raw_filename, content)
+    try:
+        db.add(doc)
+        db.commit()
+        db.refresh(doc)
+    except Exception:
+        db.rollback()
+        if os.path.exists(temp_path):
+            os.remove(temp_path)
+        raise
+
+    background_tasks.add_task(
+        ingest_document_from_path,
+        doc.id,
+        raw_filename,
+        temp_path,
+    )
     return doc
 
 
@@ -135,11 +173,11 @@ def delete_document(
 ) -> Response:
     """Delete a user-owned document and remove its stored file if present."""
     doc = _get_user_document_or_404(db, document_id, current_user.id)
-    storage_path = Path(doc.storage_path)
+    storage_path = Path(doc.storage_path) if doc.storage_path else None
     db.delete(doc)
     db.commit()
 
-    if storage_path.exists():
+    if storage_path is not None and storage_path.exists():
         storage_path.unlink(missing_ok=True)
 
     return Response(status_code=status.HTTP_204_NO_CONTENT)

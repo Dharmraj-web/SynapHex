@@ -1,3 +1,4 @@
+import os
 from typing import Any
 from uuid import UUID
 
@@ -8,7 +9,10 @@ from app.core.database import SessionLocal, get_engine
 from app.models.document import Document, DocumentChunk
 from app.services.llm import get_llm_provider, record_usage
 from app.services.rag.chunker import chunk_text
-from app.services.rag.extractor import extract_text_from_bytes
+from app.services.rag.extractor import (
+    extract_text_from_bytes,
+    extract_text_from_path,
+)
 
 
 def _open_session() -> Session:
@@ -40,50 +44,80 @@ def _set_document_status(
         db.close()
 
 
+async def _ingest_extracted_text(
+    document_id: UUID,
+    user_id: UUID,
+    extracted_text: str,
+) -> None:
+    chunks = chunk_text(extracted_text, chunk_size=800, overlap=150)
+    if not chunks:
+        raise ValueError("Document produced zero indexable text chunks.")
+
+    provider = get_llm_provider()
+    embeddings: list[list[float]] = []
+    for chunk in chunks:
+        vector = await provider.embed_text(chunk)
+        embeddings.append(vector)
+
+    db = _open_session()
+    try:
+        for idx, (chunk, vector) in enumerate(zip(chunks, embeddings)):
+            chunk_row = DocumentChunk(
+                document_id=document_id,
+                user_id=user_id,
+                chunk_index=idx,
+                content=chunk,
+                metadata_={"token_count": len(chunk.split())},
+                embedding=vector,
+            )
+            db.add(chunk_row)
+
+        doc = db.get(Document, document_id)
+        if doc is not None:
+            doc.processing_status = "ready"
+            doc.error_message = None
+        db.commit()
+    finally:
+        db.close()
+
+
 async def ingest_document(
     document_id: UUID,
     filename: str,
     content: bytes,
 ) -> None:
-    """Extract, chunk, embed, and persist pgvector chunks for an uploaded document."""
+    """Extract, chunk, embed, and persist pgvector chunks from uploaded bytes."""
     user_id = _set_document_status(document_id, "processing", error_message=None)
     if user_id is None:
         return
 
     try:
         extracted_text = extract_text_from_bytes(filename, content)
-        chunks = chunk_text(extracted_text, chunk_size=800, overlap=150)
-        if not chunks:
-            raise ValueError("Document produced zero indexable text chunks.")
-
-        provider = get_llm_provider()
-        embeddings: list[list[float]] = []
-        for chunk in chunks:
-            vector = await provider.embed_text(chunk)
-            embeddings.append(vector)
-
-        db = _open_session()
-        try:
-            for idx, (chunk, vector) in enumerate(zip(chunks, embeddings)):
-                chunk_row = DocumentChunk(
-                    document_id=document_id,
-                    user_id=user_id,
-                    chunk_index=idx,
-                    content=chunk,
-                    metadata_={"token_count": len(chunk.split())},
-                    embedding=vector,
-                )
-                db.add(chunk_row)
-
-            doc = db.get(Document, document_id)
-            if doc is not None:
-                doc.processing_status = "ready"
-                doc.error_message = None
-            db.commit()
-        finally:
-            db.close()
+        await _ingest_extracted_text(document_id, user_id, extracted_text)
     except Exception as exc:
         _set_document_status(document_id, "failed", error_message=str(exc))
+
+
+async def ingest_document_from_path(
+    document_id: UUID,
+    filename: str,
+    file_path: str,
+) -> None:
+    """Extract from disk, chunk, embed, persist chunks, and delete temp file."""
+    try:
+        user_id = _set_document_status(
+            document_id, "processing", error_message=None
+        )
+        if user_id is None:
+            return
+
+        extracted_text = extract_text_from_path(filename, file_path)
+        await _ingest_extracted_text(document_id, user_id, extracted_text)
+    except Exception as exc:
+        _set_document_status(document_id, "failed", error_message=str(exc))
+    finally:
+        if file_path and os.path.exists(file_path):
+            os.remove(file_path)
 
 
 async def answer_document_question(
