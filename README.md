@@ -97,7 +97,7 @@ By default, the frontend connects to `http://localhost:8000` (configurable via `
    - `JWT_ALGORITHM=HS256`
    - `ACCESS_TOKEN_EXPIRE_MINUTES=60`
    - `GEMINI_API_KEY=<your-gemini-api-key>`
-   - `GEMINI_MODEL=gemini-3.8-flash`
+   - `GEMINI_MODEL=gemini-3.5-flash-lite`
    - `GEMINI_EMBEDDING_MODEL=gemini-embedding-001`
    - `LLM_MAX_CONCURRENCY=2`
    - `TAVILY_API_KEY=` *(optional)*
