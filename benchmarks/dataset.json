@@ -1,0 +1,37 @@
+[
+  {"id": "ca-1", "category": "current_affairs", "query": "G20 Summit 2026 key climate finance and digital infrastructure outcomes", "expected_topics": ["g20", "summit", "2026", "climate", "digital"], "has_contradiction_test": false},
+  {"id": "ca-2", "category": "current_affairs", "query": "Global AI safety regulation milestones in EU and India 2026", "expected_topics": ["ai", "safety", "regulation", "eu", "india"], "has_contradiction_test": false},
+  {"id": "ca-3", "category": "current_affairs", "query": "COP31 climate negotiations loss and damage fund commitments", "expected_topics": ["climate", "loss", "damage", "fund"], "has_contradiction_test": false},
+  {"id": "ca-4", "category": "current_affairs", "query": "2026 global semiconductor export control updates and supply chain shifts", "expected_topics": ["semiconductor", "export", "supply", "chain"], "has_contradiction_test": false},
+  {"id": "ca-5", "category": "current_affairs", "query": "WHO pandemic preparedness treaty adoption status 2026", "expected_topics": ["who", "pandemic", "treaty", "2026"], "has_contradiction_test": false},
+
+  {"id": "st-1", "category": "science_tech", "query": "Solid-state battery energy density and cycle life breakthroughs 2026", "expected_topics": ["solid-state", "battery", "energy", "density"], "has_contradiction_test": true},
+  {"id": "st-2", "category": "science_tech", "query": "Logical qubit error correction thresholds in superconducting processors", "expected_topics": ["qubit", "error", "correction", "quantum"], "has_contradiction_test": false},
+  {"id": "st-3", "category": "science_tech", "query": "Sparse attention mechanisms for million-token LLM inference efficiency", "expected_topics": ["sparse", "attention", "llm", "inference"], "has_contradiction_test": false},
+  {"id": "st-4", "category": "science_tech", "query": "CRISPR base editing clinical trial efficacy and safety outcomes", "expected_topics": ["crispr", "clinical", "trial", "editing"], "has_contradiction_test": false},
+  {"id": "st-5", "category": "science_tech", "query": "Small modular nuclear reactors SMR licensing and cost metrics 2026", "expected_topics": ["modular", "nuclear", "smr", "cost"], "has_contradiction_test": true},
+
+  {"id": "ec-1", "category": "economics", "query": "India sovereign AI compute investment and GDP productivity impact 2030", "expected_topics": ["india", "compute", "gdp", "productivity"], "has_contradiction_test": false},
+  {"id": "ec-2", "category": "economics", "query": "Central bank digital currency CBDC cross-border settlement pilots 2026", "expected_topics": ["cbdc", "central", "bank", "settlement"], "has_contradiction_test": false},
+  {"id": "ec-3", "category": "economics", "query": "Global sovereign debt restructuring mechanisms and IMF SDR allocation", "expected_topics": ["debt", "restructuring", "imf", "sdr"], "has_contradiction_test": false},
+  {"id": "ec-4", "category": "economics", "query": "Data center electricity demand growth and grid investment economics", "expected_topics": ["data", "center", "electricity", "grid"], "has_contradiction_test": true},
+  {"id": "ec-5", "category": "economics", "query": "Carbon border adjustment mechanism CBAM trade impact on emerging markets", "expected_topics": ["cbam", "carbon", "trade", "markets"], "has_contradiction_test": false},
+
+  {"id": "pi-1", "category": "politics_ir", "query": "Indo-Pacific maritime security frameworks and Quad technology cooperation", "expected_topics": ["indo-pacific", "quad", "security", "technology"], "has_contradiction_test": false},
+  {"id": "pi-2", "category": "politics_ir", "query": "BRICS expansion economic coordination and payment system proposals", "expected_topics": ["brics", "expansion", "economic", "payment"], "has_contradiction_test": false},
+  {"id": "pi-3", "category": "politics_ir", "query": "US-EU critical minerals partnership and green industrial subsidies", "expected_topics": ["critical", "minerals", "subsidies", "green"], "has_contradiction_test": false},
+  {"id": "pi-4", "category": "politics_ir", "query": "Arctic shipping route governance and geopolitical competition 2026", "expected_topics": ["arctic", "shipping", "governance", "geopolitical"], "has_contradiction_test": false},
+  {"id": "pi-5", "category": "politics_ir", "query": "UN Security Council reform proposals and Global South representation", "expected_topics": ["un", "security", "council", "reform"], "has_contradiction_test": false},
+
+  {"id": "ac-1", "category": "academic", "query": "Hybrid pgvector and BM25 Reciprocal Rank Fusion retrieval accuracy paper", "expected_topics": ["pgvector", "bm25", "retrieval", "accuracy"], "has_contradiction_test": false},
+  {"id": "ac-2", "category": "academic", "query": "Mechanistic interpretability of transformer induction heads empirical study", "expected_topics": ["interpretability", "transformer", "induction", "study"], "has_contradiction_test": false},
+  {"id": "ac-3", "category": "academic", "query": "Protein folding diffusion model benchmarks against AlphaFold3", "expected_topics": ["protein", "folding", "diffusion", "benchmarks"], "has_contradiction_test": false},
+  {"id": "ac-4", "category": "academic", "query": "Synthetic pretraining data collapse risks and mitigation theorems", "expected_topics": ["synthetic", "data", "collapse", "mitigation"], "has_contradiction_test": true},
+  {"id": "ac-5", "category": "academic", "query": "Federated learning differential privacy accuracy tradeoffs in healthcare", "expected_topics": ["federated", "privacy", "healthcare", "accuracy"], "has_contradiction_test": false},
+
+  {"id": "cc-1", "category": "complex_comparative", "query": "Comparative economics of Solid-State vs LFP EV batteries 2025 to 2032", "expected_topics": ["solid-state", "lfp", "batteries", "economics"], "has_contradiction_test": true},
+  {"id": "cc-2", "category": "complex_comparative", "query": "Open-weights vs proprietary frontier LLMs total cost of ownership enterprise benchmark", "expected_topics": ["open-weights", "proprietary", "llm", "cost"], "has_contradiction_test": false},
+  {"id": "cc-3", "category": "complex_comparative", "query": "Green hydrogen vs battery electric heavy trucking lifecycle emissions and cost", "expected_topics": ["hydrogen", "battery", "trucking", "emissions"], "has_contradiction_test": true},
+  {"id": "cc-4", "category": "complex_comparative", "query": "PostgreSQL pgvector vs dedicated vector databases latency and cost comparison", "expected_topics": ["pgvector", "vector", "latency", "cost"], "has_contradiction_test": false},
+  {"id": "cc-5", "category": "complex_comparative", "query": "EU AI Act vs US NIST AI RMF compliance obligations for enterprise AI", "expected_topics": ["eu", "nist", "compliance", "ai"], "has_contradiction_test": false}
+]

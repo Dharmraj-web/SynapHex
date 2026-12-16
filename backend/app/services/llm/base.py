@@ -43,3 +43,6 @@ class BaseLLMProvider(ABC):
     @abstractmethod
     async def embed_text(self, text: str) -> list[float]:
         """Generate a 768-dimensional embedding vector for the input text."""
+
+
+LLMProvider = BaseLLMProvider

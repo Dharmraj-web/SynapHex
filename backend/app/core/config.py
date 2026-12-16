@@ -18,8 +18,17 @@ class Settings(BaseSettings):
     GEMINI_API_KEY: str = ""
     GEMINI_MODEL: str = "gemini-3.8-flash"
     GEMINI_EMBEDDING_MODEL: str = "gemini-embedding-001"
+    LLM_PROVIDER: str = "google"
+    OPENAI_COMPATIBLE_BASE_URL: str = "https://api.openai.com/v1"
+    OPENAI_COMPATIBLE_API_KEY: str = ""
+    OPENAI_COMPATIBLE_MODEL: str = "gpt-4o-mini"
+    OPENAI_COMPATIBLE_EMBEDDING_MODEL: str = "text-embedding-3-small"
     LLM_MAX_CONCURRENCY: int = 2
     TAVILY_API_KEY: str = ""
+    EXA_API_KEY: str = ""
+    RESEARCH_HTTP_TIMEOUT_SECONDS: float = 12.0
+    RATE_LIMIT_ENABLED: bool = True
+    RATE_LIMIT_REQUESTS_PER_MINUTE: int = 180
     MAX_UPLOAD_SIZE_BYTES: int = 5 * 1024 * 1024 * 1024
 
     @property

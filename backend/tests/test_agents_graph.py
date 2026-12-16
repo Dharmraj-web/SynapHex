@@ -5,15 +5,18 @@ import uuid
 import pytest
 
 from app.agents import analyst as analyst_module
+from app.agents import contradiction_detector as contradiction_module
 from app.agents import fact_checker as fact_checker_module
 from app.agents import graph as graph_module
 from app.agents import planner as planner_module
+from app.agents import quality_evaluator as quality_evaluator_module
 from app.agents import researcher as researcher_module
 from app.agents import reviewer as reviewer_module
 from app.agents import writer as writer_module
 from app.agents.state import (
     AnalystOutput,
     ClaimCheck,
+    ContradictionDetectorOutput,
     FactCheckerOutput,
     FindingItem,
     PlannerOutput,
@@ -133,6 +136,7 @@ def test_full_research_graph_end_to_end(monkeypatch: pytest.MonkeyPatch) -> None
     monkeypatch.setattr(researcher_module, "get_llm_provider", lambda: _make_provider(researcher_output))
     monkeypatch.setattr(analyst_module, "get_llm_provider", lambda: _make_provider(analyst_output))
     monkeypatch.setattr(fact_checker_module, "get_llm_provider", lambda: _make_provider(fact_checker_output))
+    monkeypatch.setattr(contradiction_module, "get_llm_provider", lambda: _make_provider(ContradictionDetectorOutput(contradictions=[])))
     monkeypatch.setattr(reviewer_module, "get_llm_provider", lambda: _make_provider(reviewer_output))
     monkeypatch.setattr(writer_module, "get_llm_provider", lambda: _make_provider(writer_output))
 
@@ -160,13 +164,19 @@ def test_full_research_graph_end_to_end(monkeypatch: pytest.MonkeyPatch) -> None
         researcher_module,
         analyst_module,
         fact_checker_module,
+        contradiction_module,
         reviewer_module,
         writer_module,
+        quality_evaluator_module,
     ):
         if hasattr(mod, "update_project_status"):
             monkeypatch.setattr(mod, "update_project_status", MagicMock())
-        monkeypatch.setattr(mod, "log_agent_execution", MagicMock())
-        monkeypatch.setattr(mod, "persist_llm_usage", MagicMock())
+        if hasattr(mod, "log_agent_execution"):
+            monkeypatch.setattr(mod, "log_agent_execution", MagicMock())
+        if hasattr(mod, "persist_llm_usage"):
+            monkeypatch.setattr(mod, "persist_llm_usage", MagicMock())
+        if hasattr(mod, "update_report_quality_evaluation"):
+            monkeypatch.setattr(mod, "update_report_quality_evaluation", MagicMock())
 
     monkeypatch.setattr(
         planner_module,

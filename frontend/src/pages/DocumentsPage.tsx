@@ -327,8 +327,7 @@ export function DocumentsPage() {
         >
           <Info className="h-4 w-4 shrink-0 text-[#3B5BDB]" />
           <span>
-            Backend API not connected yet (Phase 3). Showing empty document
-            library.
+            Backend API is currently unreachable. Showing empty document library.
           </span>
         </div>
       )}

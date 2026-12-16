@@ -6,7 +6,7 @@ from app.agents.persistence import (
     persist_llm_usage,
     update_project_status,
 )
-from app.agents.state import AnalystOutput, ResearchState
+from app.agents.state import AgentTrace, AnalystOutput, ResearchState
 from app.services.llm import get_llm_provider
 
 _ANALYST_SYSTEM_INSTRUCTION = (
@@ -51,6 +51,14 @@ async def analyst_node(state: ResearchState) -> ResearchState:
         analysis_dict = parsed.model_dump() if parsed else {}
 
         duration_ms = int((time.perf_counter() - start) * 1000)
+        trace = AgentTrace(
+            agent_name="Data Analyst",
+            assigned_task="Synthesize findings into trends, analysis, opportunities, and challenges",
+            sources_retrieved=len(state.get("sources") or []),
+            findings_produced=len(findings),
+            status="completed",
+            duration_ms=duration_ms,
+        ).model_dump()
         if project_id:
             log_agent_execution(
                 project_id=project_id,
@@ -59,6 +67,9 @@ async def analyst_node(state: ResearchState) -> ResearchState:
                 status="completed",
                 tasks_completed=len(findings),
                 duration_ms=duration_ms,
+                assigned_task=trace["assigned_task"],
+                sources_retrieved=trace["sources_retrieved"],
+                findings_produced=len(findings),
             )
         if user_id:
             persist_llm_usage(
@@ -76,9 +87,11 @@ async def analyst_node(state: ResearchState) -> ResearchState:
                 "message": "Synthesized key trends, opportunities, and challenges.",
             }
         )
+        traces = [*list(state.get("agent_traces") or []), trace]
         return {
             **state,
             "analysis": analysis_dict,
+            "agent_traces": traces,
             "events": events,
         }
     except Exception as exc:
@@ -92,10 +105,24 @@ async def analyst_node(state: ResearchState) -> ResearchState:
                 tasks_completed=0,
                 duration_ms=duration_ms,
                 error_message=str(exc),
+                errors=[str(exc)],
             )
         errors = list(state.get("errors") or [])
         errors.append(f"Data Analyst failed: {exc}")
+        limitations = [*list(state.get("limitations") or []), f"Data Analyst limitation: {exc}"]
+        traces = [
+            *list(state.get("agent_traces") or []),
+            AgentTrace(
+                agent_name="Data Analyst",
+                assigned_task="Synthesize findings",
+                status="failed",
+                errors=[str(exc)],
+                duration_ms=duration_ms,
+            ).model_dump(),
+        ]
         return {
             **state,
+            "agent_traces": traces,
+            "limitations": limitations,
             "errors": errors,
         }

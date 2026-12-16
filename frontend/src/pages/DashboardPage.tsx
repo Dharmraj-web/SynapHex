@@ -8,7 +8,6 @@ import {
   FolderOpen,
   History,
   Info,
-  Loader2,
   Plus,
   ShieldCheck,
 } from 'lucide-react'
@@ -210,7 +209,7 @@ export function DashboardPage() {
         >
           <Info className="h-4 w-4 shrink-0 text-[#3B5BDB]" />
           <span>
-            Backend API not connected yet (Phase 3). Showing empty workspace state.
+            Backend API is currently unreachable. Showing empty workspace state.
           </span>
         </div>
       )}
@@ -264,9 +263,13 @@ export function DashboardPage() {
         </div>
 
         {isLoading ? (
-          <div className="flex items-center justify-center gap-2.5 py-12 text-sm text-[#4A5568]">
-            <Loader2 className="h-4 w-4 animate-spin text-[#3B5BDB]" />
-            <span>Loading research projects...</span>
+          <div className="space-y-3 py-4" aria-label="Loading research projects">
+            {[1, 2, 3].map((row) => (
+              <div
+                key={row}
+                className="h-16 animate-pulse rounded-2xl border border-[#E2E8F0] bg-[#F8FAFC]"
+              />
+            ))}
           </div>
         ) : projects.length === 0 ? (
           <div className="rounded-2xl border border-dashed border-[#CBD5E1] bg-[#F8FAFC]/80 px-6 py-12 text-center">

@@ -1,28 +1,38 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Link, useLocation, useSearchParams } from 'react-router-dom'
 import {
   Activity,
   AlertCircle,
   ArrowRight,
+  CheckCircle2,
+  Clock,
   Database,
   ExternalLink,
   FileSearch,
+  Filter,
   Globe,
   Loader2,
   Play,
+  ShieldCheck,
   Sparkles,
+  StopCircle,
+  XCircle,
 } from 'lucide-react'
 import { AgentMonitor } from '../components/AgentMonitor'
 import { API_BASE_URL, TOKEN_STORAGE_KEY, apiRequest } from '../lib/api'
 import type {
   AgentExecution,
   ResearchFinding,
+  ResearchMode,
   ResearchSource,
   ResearchStatus,
+  SourceEvaluationItem,
+  SourceEvaluationsSummary,
+  VerifiedClaimItem,
 } from '../types/research'
 
-type ResearchDepth = 'standard' | 'deep'
-type WorkspaceTab = 'activity' | 'sources' | 'findings'
+type WorkspaceTab = 'activity' | 'sources' | 'evidence' | 'findings'
+type SourceFilter = 'all' | 'accepted' | 'rejected'
 
 interface ActivityEvent {
   id: string
@@ -42,6 +52,15 @@ interface ProjectPayloadResponse {
   findings?: ResearchFinding[]
 }
 
+const SOURCE_CATEGORY_OPTIONS = [
+  { id: 'academic', label: 'Academic' },
+  { id: 'government', label: 'Government' },
+  { id: 'news', label: 'News' },
+  { id: 'research', label: 'Research Labs' },
+  { id: 'international_org', label: 'Intl Orgs' },
+  { id: 'documentation', label: 'Docs' },
+] as const
+
 export function WorkspacePage() {
   const location = useLocation()
   const [searchParams] = useSearchParams()
@@ -51,9 +70,17 @@ export function WorkspacePage() {
   const [query, setQuery] = useState(
     () => locationState?.initialQuery?.trim() || '',
   )
-  const [depth, setDepth] = useState<ResearchDepth>('standard')
-  const [maxReviewLoops, setMaxReviewLoops] = useState<1 | 2>(1)
+  const [mode, setMode] = useState<ResearchMode>('standard')
+  const [maxReviewLoops, setMaxReviewLoops] = useState<1 | 2 | 3>(1)
+  const [maxExecutionSeconds, setMaxExecutionSeconds] = useState<number>(180)
+  const [language, setLanguage] = useState<'en' | 'hi'>('en')
   const [includeRag, setIncludeRag] = useState<boolean>(true)
+  const [sourcePreferences, setSourcePreferences] = useState<string[]>([
+    'academic',
+    'government',
+    'news',
+    'research',
+  ])
 
   const [activeProjectId, setActiveProjectId] = useState<string | null>(
     urlProjectId,
@@ -61,11 +88,26 @@ export function WorkspacePage() {
   const [projectStatus, setProjectStatus] = useState<ResearchStatus | null>(null)
   const [executions, setExecutions] = useState<AgentExecution[]>([])
   const [sources, setSources] = useState<ResearchSource[]>([])
+  const [evaluations, setEvaluations] = useState<SourceEvaluationItem[]>([])
+  const [claims, setClaims] = useState<VerifiedClaimItem[]>([])
   const [findings, setFindings] = useState<ResearchFinding[]>([])
   const [activityLog, setActivityLog] = useState<ActivityEvent[]>([])
   const [activeTab, setActiveTab] = useState<WorkspaceTab>('activity')
+  const [sourceFilter, setSourceFilter] = useState<SourceFilter>('all')
+
+  const [liveCounters, setLiveCounters] = useState({
+    sourcesDiscovered: 0,
+    sourcesAccepted: 0,
+    sourcesRejected: 0,
+    claimsExtracted: 0,
+    claimsVerified: 0,
+    iterations: 0,
+  })
+  const [elapsedSeconds, setElapsedSeconds] = useState<number>(0)
+  const runStartedAtRef = useRef<number | null>(null)
 
   const [isLaunching, setIsLaunching] = useState(false)
+  const [isCancelling, setIsCancelling] = useState(false)
   const [isStreamConnected, setIsStreamConnected] = useState(false)
   const [error, setError] = useState<string | null>(null)
 
@@ -79,6 +121,56 @@ export function WorkspacePage() {
     }
     setIsStreamConnected(false)
   }, [])
+
+  const fetchSourceEvaluationsAndClaims = useCallback(async (projectId: string) => {
+    const [evalSummary, claimList] = await Promise.all([
+      apiRequest<SourceEvaluationsSummary>(
+        `/api/v1/projects/${encodeURIComponent(projectId)}/sources/evaluations`,
+      ).catch(() => null),
+      apiRequest<VerifiedClaimItem[]>(
+        `/api/v1/projects/${encodeURIComponent(projectId)}/claims`,
+      ).catch(() => []),
+    ])
+    if (evalSummary) {
+      setEvaluations(evalSummary.evaluations)
+      setLiveCounters((prev) => ({
+        ...prev,
+        sourcesDiscovered: evalSummary.discovered_count,
+        sourcesAccepted: evalSummary.accepted_count,
+        sourcesRejected: evalSummary.rejected_count,
+      }))
+    }
+    if (Array.isArray(claimList) && claimList.length > 0) {
+      setClaims(claimList)
+      setLiveCounters((prev) => ({
+        ...prev,
+        claimsExtracted: claimList.length,
+        claimsVerified: claimList.filter((c) =>
+          ['verified', 'partially_verified', 'supported', 'partially_supported'].includes(
+            (c.verification_label || c.verification_status).toLowerCase(),
+          ),
+        ).length,
+      }))
+    }
+  }, [])
+
+  useEffect(() => {
+    const isRunning =
+      projectStatus !== null &&
+      !['completed', 'failed', 'cancelled', 'pending'].includes(projectStatus)
+    if (!isRunning) {
+      return
+    }
+    if (runStartedAtRef.current === null) {
+      runStartedAtRef.current = Date.now()
+    }
+    const timer = window.setInterval(() => {
+      if (runStartedAtRef.current !== null) {
+        setElapsedSeconds(Math.floor((Date.now() - runStartedAtRef.current) / 1000))
+      }
+    }, 1000)
+    return () => window.clearInterval(timer)
+  }, [projectStatus])
 
   const connectToProjectStream = useCallback(
     (projectId: string) => {
@@ -105,6 +197,14 @@ export function WorkspacePage() {
             source?: ResearchSource
             findings?: ResearchFinding[]
             finding?: ResearchFinding
+            claims?: VerifiedClaimItem[]
+            sources_discovered?: number
+            sources_accepted?: number
+            sources_rejected?: number
+            claims_extracted?: number
+            claims_verified?: number
+            iterations?: number
+            count?: number
             message?: string
             agent_name?: string
           }
@@ -119,6 +219,29 @@ export function WorkspacePage() {
 
           if (parsed.status === 'failed' && parsed.error_message) {
             setError(parsed.error_message)
+          }
+
+          if (parsed.type === 'sources_discovered' && parsed.count !== undefined) {
+            setLiveCounters((prev) => ({ ...prev, sourcesDiscovered: parsed.count! }))
+          } else if (parsed.type === 'sources_accepted' && parsed.count !== undefined) {
+            setLiveCounters((prev) => ({ ...prev, sourcesAccepted: parsed.count! }))
+          } else if (parsed.type === 'sources_rejected' && parsed.count !== undefined) {
+            setLiveCounters((prev) => ({ ...prev, sourcesRejected: parsed.count! }))
+          }
+
+          if (parsed.type === 'snapshot') {
+            setLiveCounters((prev) => ({
+              sourcesDiscovered: parsed.sources_discovered ?? prev.sourcesDiscovered,
+              sourcesAccepted: parsed.sources_accepted ?? prev.sourcesAccepted,
+              sourcesRejected: parsed.sources_rejected ?? prev.sourcesRejected,
+              claimsExtracted: parsed.claims_extracted ?? prev.claimsExtracted,
+              claimsVerified: parsed.claims_verified ?? prev.claimsVerified,
+              iterations: parsed.iterations ?? prev.iterations,
+            }))
+          }
+
+          if (Array.isArray(parsed.claims)) {
+            setClaims(parsed.claims)
           }
 
           if (Array.isArray(parsed.executions)) {
@@ -154,6 +277,7 @@ export function WorkspacePage() {
 
           if (Array.isArray(parsed.sources)) {
             setSources(parsed.sources)
+            void fetchSourceEvaluationsAndClaims(projectId)
           } else if (parsed.source) {
             const incomingSource = parsed.source
             setSources((prev) =>
@@ -186,7 +310,12 @@ export function WorkspacePage() {
             ])
           }
 
-          if (parsed.status === 'completed' || parsed.status === 'failed') {
+          if (
+            parsed.status === 'completed' ||
+            parsed.status === 'failed' ||
+            parsed.status === 'cancelled'
+          ) {
+            void fetchSourceEvaluationsAndClaims(projectId)
             closeStream()
           }
         } catch {
@@ -202,7 +331,7 @@ export function WorkspacePage() {
         closeStream()
       }
     },
-    [closeStream],
+    [closeStream, fetchSourceEvaluationsAndClaims],
   )
 
   useEffect(() => {
@@ -239,7 +368,13 @@ export function WorkspacePage() {
         setSources(sourceList)
         if (project.findings) setFindings(project.findings)
 
-        if (project.status !== 'completed' && project.status !== 'failed') {
+        await fetchSourceEvaluationsAndClaims(project.id)
+
+        if (
+          project.status !== 'completed' &&
+          project.status !== 'failed' &&
+          project.status !== 'cancelled'
+        ) {
           connectToProjectStream(project.id)
         }
       } catch (err) {
@@ -257,7 +392,27 @@ export function WorkspacePage() {
     return () => {
       active = false
     }
-  }, [urlProjectId, connectToProjectStream])
+  }, [urlProjectId, connectToProjectStream, fetchSourceEvaluationsAndClaims])
+
+  const handleModeSelect = (selected: ResearchMode) => {
+    setMode(selected)
+    if (selected === 'quick') {
+      setMaxReviewLoops(1)
+      setMaxExecutionSeconds(90)
+    } else if (selected === 'standard') {
+      setMaxReviewLoops(1)
+      setMaxExecutionSeconds(180)
+    } else {
+      setMaxReviewLoops(2)
+      setMaxExecutionSeconds(300)
+    }
+  }
+
+  const toggleSourcePreference = (catId: string) => {
+    setSourcePreferences((prev) =>
+      prev.includes(catId) ? prev.filter((id) => id !== catId) : [...prev, catId],
+    )
+  }
 
   const handleLaunch = async (e: React.FormEvent<HTMLFormElement>) => {
     e.preventDefault()
@@ -280,25 +435,41 @@ export function WorkspacePage() {
             title: trimmedQuery.slice(0, 120),
             query: trimmedQuery,
             config: {
-              depth,
+              mode,
+              depth: mode === 'deep' ? 'deep' : 'standard',
               max_review_loops: maxReviewLoops,
+              max_execution_seconds: maxExecutionSeconds,
               include_rag: includeRag,
+              source_preferences: sourcePreferences,
+              language,
             },
           }),
         },
       )
 
+      runStartedAtRef.current = Date.now()
+      setElapsedSeconds(0)
       setActiveProjectId(created.id)
       setProjectStatus(created.status)
       setExecutions([])
       setSources([])
+      setEvaluations([])
+      setClaims([])
       setFindings([])
+      setLiveCounters({
+        sourcesDiscovered: 0,
+        sourcesAccepted: 0,
+        sourcesRejected: 0,
+        claimsExtracted: 0,
+        claimsVerified: 0,
+        iterations: 0,
+      })
       setActivityLog([
         {
           id: `init-${Date.now()}`,
           timestamp: new Date().toISOString(),
           agent_name: 'orchestrator',
-          message: `Investigation created (${created.id}). Starting LangGraph pipeline...`,
+          message: `Investigation created (${created.id}) in ${mode.toUpperCase()} mode. Starting 11-role LangGraph pipeline...`,
         },
       ])
 
@@ -319,6 +490,56 @@ export function WorkspacePage() {
     }
   }
 
+  const handleCancelRun = async () => {
+    if (!activeProjectId) return
+    setIsCancelling(true)
+    try {
+      await apiRequest<{ project_id: string; status: string }>(
+        `/api/v1/projects/${encodeURIComponent(activeProjectId)}/cancel`,
+        { method: 'POST' },
+      )
+      setProjectStatus('cancelled')
+      closeStream()
+    } catch (err) {
+      setError(
+        err instanceof Error ? err.message : 'Unable to cancel active run.',
+      )
+    } finally {
+      setIsCancelling(false)
+    }
+  }
+
+  const displayedSources = useMemo(() => {
+    if (evaluations.length > 0) {
+      if (sourceFilter === 'accepted') {
+        return evaluations.filter((e) => e.status === 'accepted')
+      }
+      if (sourceFilter === 'rejected') {
+        return evaluations.filter((e) => e.status === 'rejected')
+      }
+      return evaluations
+    }
+    return sources.map((s) => ({
+      id: s.id,
+      url: s.url,
+      canonical_url: s.canonical_url || s.url,
+      title: s.title,
+      domain: s.domain,
+      snippet: s.snippet,
+      source_category: s.source_category || s.source_type,
+      provider: s.provider || 'web',
+      status: 'accepted' as const,
+      relevance_score: s.relevance_score ?? 1.0,
+      credibility_score: s.credibility_score ?? null,
+      decision_reason:
+        s.decision_reason || 'Accepted by SourceRelevanceEngine.',
+    }))
+  }, [evaluations, sources, sourceFilter])
+
+  const isActiveRun =
+    projectStatus !== null &&
+    !['completed', 'failed', 'cancelled', 'pending'].includes(projectStatus)
+
   return (
     <div className="space-y-8">
       {/* Header */}
@@ -331,20 +552,32 @@ export function WorkspacePage() {
             Research Workspace
           </h1>
           <p className="mt-1 text-sm text-[#4A5568]">
-            Configure multi-agent investigation parameters and monitor real-time
-            execution.
+            Configure multi-agent investigation modes, guardrails, and inspect live source & claim verification.
           </p>
         </div>
 
-        {activeProjectId && projectStatus === 'completed' && (
-          <Link
-            to={`/reports/${encodeURIComponent(activeProjectId)}`}
-            className="clay-button-primary shrink-0"
-          >
-            View Full Report
-            <ArrowRight className="h-4 w-4" />
-          </Link>
-        )}
+        <div className="flex flex-wrap items-center gap-3">
+          {activeProjectId && isActiveRun && (
+            <button
+              type="button"
+              onClick={() => void handleCancelRun()}
+              disabled={isCancelling}
+              className="clay-button-secondary !border-[#FA5252]/30 !text-[#B91C1C]"
+            >
+              <StopCircle className="h-4 w-4" />
+              {isCancelling ? 'Cancelling...' : 'Cancel Run'}
+            </button>
+          )}
+          {activeProjectId && projectStatus === 'completed' && (
+            <Link
+              to={`/reports/${encodeURIComponent(activeProjectId)}`}
+              className="clay-button-primary shrink-0"
+            >
+              View Full Report
+              <ArrowRight className="h-4 w-4" />
+            </Link>
+          )}
+        </div>
       </div>
 
       {/* Prominent Completion Banner */}
@@ -355,7 +588,7 @@ export function WorkspacePage() {
               Investigation Complete
             </p>
             <p className="mt-1 text-sm font-medium text-[#1A202C]">
-              All six agents finished and generated your cited research report.
+              All agents finished, validated citations, and generated your scored research report.
             </p>
           </div>
           <Link
@@ -380,14 +613,14 @@ export function WorkspacePage() {
                 Research Launcher
               </h2>
               <p className="text-xs text-[#4A5568]">
-                Define your topic, depth, review bounds, and private RAG scope.
+                Select mode, iteration limits, source preferences, language, and private RAG scope.
               </p>
             </div>
           </div>
 
           {projectStatus && (
             <span className="rounded-full border border-[#3B5BDB]/20 bg-[#3B5BDB]/10 px-3 py-1 font-mono text-xs font-medium capitalize text-[#3B5BDB]">
-              Status: {projectStatus}
+              Stage: {projectStatus}
             </span>
           )}
         </div>
@@ -420,20 +653,20 @@ export function WorkspacePage() {
             />
           </div>
 
-          {/* Glass Configuration Strip */}
-          <div className="glass-panel grid gap-4 !rounded-2xl p-4 sm:grid-cols-3 sm:items-center">
+          {/* Controls Strip */}
+          <div className="glass-panel grid gap-4 !rounded-2xl p-4 sm:grid-cols-2 lg:grid-cols-4">
             <div>
               <span className="mb-1.5 block font-mono text-[11px] font-semibold uppercase tracking-wide text-[#4A5568]">
-                Research Depth
+                Research Mode
               </span>
               <div className="inline-flex w-full rounded-xl border border-[#CBD5E1]/80 bg-white/85 p-1">
-                {(['standard', 'deep'] as const).map((option) => (
+                {(['quick', 'standard', 'deep'] as const).map((option) => (
                   <button
                     key={option}
                     type="button"
-                    onClick={() => setDepth(option)}
-                    className={`flex-1 rounded-lg px-3 py-1.5 text-xs font-semibold capitalize transition-all ${
-                      depth === option
+                    onClick={() => handleModeSelect(option)}
+                    className={`flex-1 rounded-lg px-2.5 py-1.5 text-xs font-semibold capitalize transition-all ${
+                      mode === option
                         ? 'bg-[#3B5BDB] text-white shadow-sm'
                         : 'text-[#4A5568] hover:text-[#1A202C]'
                     }`}
@@ -449,20 +682,50 @@ export function WorkspacePage() {
                 Max Review Loops
               </span>
               <div className="inline-flex w-full rounded-xl border border-[#CBD5E1]/80 bg-white/85 p-1">
-                {([1, 2] as const).map((count) => (
+                {([1, 2, 3] as const).map((count) => (
                   <button
                     key={count}
                     type="button"
                     onClick={() => setMaxReviewLoops(count)}
-                    className={`flex-1 rounded-lg px-3 py-1.5 font-mono text-xs font-semibold transition-all ${
+                    className={`flex-1 rounded-lg px-2 py-1.5 font-mono text-xs font-semibold transition-all ${
                       maxReviewLoops === count
                         ? 'bg-[#3B5BDB] text-white shadow-sm'
                         : 'text-[#4A5568] hover:text-[#1A202C]'
                     }`}
                   >
-                    {count} {count === 1 ? 'Loop' : 'Loops'}
+                    {count}
                   </button>
                 ))}
+              </div>
+            </div>
+
+            <div>
+              <label
+                htmlFor="time-limit-select"
+                className="mb-1.5 block font-mono text-[11px] font-semibold uppercase tracking-wide text-[#4A5568]"
+              >
+                Time Limit &amp; Language
+              </label>
+              <div className="flex gap-2">
+                <select
+                  id="time-limit-select"
+                  value={maxExecutionSeconds}
+                  onChange={(e) => setMaxExecutionSeconds(Number(e.target.value))}
+                  className="flex-1 rounded-xl border border-[#CBD5E1]/80 bg-white/90 px-2.5 py-1.5 font-mono text-xs text-[#1A202C]"
+                >
+                  <option value={90}>90s</option>
+                  <option value={180}>180s</option>
+                  <option value={300}>300s</option>
+                </select>
+                <select
+                  aria-label="Report output language"
+                  value={language}
+                  onChange={(e) => setLanguage(e.target.value as 'en' | 'hi')}
+                  className="rounded-xl border border-[#CBD5E1]/80 bg-white/90 px-2.5 py-1.5 font-mono text-xs text-[#1A202C]"
+                >
+                  <option value="en">EN</option>
+                  <option value="hi">HI (हिन्दी)</option>
+                </select>
               </div>
             </div>
 
@@ -470,7 +733,7 @@ export function WorkspacePage() {
               <div className="flex items-center gap-2">
                 <Database className="h-4 w-4 text-[#3B5BDB]" />
                 <span className="text-xs font-semibold text-[#1A202C]">
-                  Include Uploaded Documents (RAG)
+                  Private Docs (RAG)
                 </span>
               </div>
               <button
@@ -494,9 +757,33 @@ export function WorkspacePage() {
             </div>
           </div>
 
+          {/* Source Category Preferences */}
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="font-mono text-[11px] font-semibold uppercase tracking-wide text-[#4A5568]">
+              Source Focus:
+            </span>
+            {SOURCE_CATEGORY_OPTIONS.map((cat) => {
+              const active = sourcePreferences.includes(cat.id)
+              return (
+                <button
+                  key={cat.id}
+                  type="button"
+                  onClick={() => toggleSourcePreference(cat.id)}
+                  className={`rounded-full px-3 py-1 text-[11px] font-semibold transition-all ${
+                    active
+                      ? 'border border-[#3B5BDB]/30 bg-[#3B5BDB]/10 text-[#3B5BDB]'
+                      : 'border border-[#CBD5E1]/80 bg-white text-[#4A5568]'
+                  }`}
+                >
+                  {cat.label}
+                </button>
+              )
+            })}
+          </div>
+
           <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
             <p className="font-mono text-xs text-[#4A5568]">
-              Pipeline: <span className="text-[#1A202C]">POST /run + SSE /stream</span>
+              Pipeline: <span className="text-[#1A202C]">11-Role LangGraph + SSE /stream</span>
             </p>
             <button
               type="submit"
@@ -519,10 +806,36 @@ export function WorkspacePage() {
         </form>
       </section>
 
-      {/* Live Multi-Agent Monitor */}
-      <AgentMonitor executions={executions} isConnected={isStreamConnected} />
+      {/* Live Execution Telemetry Counters */}
+      <section aria-label="Live telemetry counters" className="grid gap-3 sm:grid-cols-3 lg:grid-cols-6">
+        {[
+          { label: 'Sources Discovered', value: liveCounters.sourcesDiscovered },
+          { label: 'Sources Accepted', value: liveCounters.sourcesAccepted },
+          { label: 'Claims Extracted', value: liveCounters.claimsExtracted },
+          { label: 'Claims Verified', value: liveCounters.claimsVerified },
+          { label: 'Iterations', value: liveCounters.iterations },
+          { label: 'Elapsed Time', value: `${elapsedSeconds}s` },
+        ].map((metric) => (
+          <div key={metric.label} className="clay-card px-4 py-3">
+            <p className="font-mono text-[10px] font-semibold uppercase tracking-wide text-[#4A5568]">
+              {metric.label}
+            </p>
+            <p className="mt-1 flex items-center gap-1.5 font-mono text-lg font-bold text-[#1A202C]">
+              {metric.label === 'Elapsed Time' && <Clock className="h-4 w-4 text-[#3B5BDB]" />}
+              {metric.value}
+            </p>
+          </div>
+        ))}
+      </section>
 
-      {/* Live Execution Details Tabs */}
+      {/* Live 11-Role Multi-Agent Monitor */}
+      <AgentMonitor
+        executions={executions}
+        isConnected={isStreamConnected}
+        projectStatus={projectStatus}
+      />
+
+      {/* Explorer Views Tabs */}
       <section className="clay-card p-6 sm:p-7">
         <div className="mb-5 flex flex-wrap items-center gap-2 border-b border-[#E2E8F0] pb-4">
           {(
@@ -535,9 +848,15 @@ export function WorkspacePage() {
               },
               {
                 id: 'sources',
-                label: 'Collected Sources',
-                count: sources.length,
+                label: 'Source Explorer',
+                count: displayedSources.length,
                 icon: Globe,
+              },
+              {
+                id: 'evidence',
+                label: 'Evidence Explorer',
+                count: claims.length,
+                icon: ShieldCheck,
               },
               {
                 id: 'findings',
@@ -602,38 +921,152 @@ export function WorkspacePage() {
             </ul>
           ))}
 
-        {activeTab === 'sources' &&
-          (sources.length === 0 ? (
+        {activeTab === 'sources' && (
+          <div className="space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2 text-xs text-[#4A5568]">
+                <Filter className="h-3.5 w-3.5" />
+                <span>Filter evaluation status:</span>
+              </div>
+              <div className="flex gap-2">
+                {(['all', 'accepted', 'rejected'] as const).map((f) => (
+                  <button
+                    key={f}
+                    type="button"
+                    onClick={() => setSourceFilter(f)}
+                    className={`rounded-full px-3 py-1 font-mono text-[11px] font-semibold capitalize ${
+                      sourceFilter === f
+                        ? 'bg-[#3B5BDB] text-white'
+                        : 'border border-[#CBD5E1] bg-white text-[#4A5568]'
+                    }`}
+                  >
+                    {f}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            {displayedSources.length === 0 ? (
+              <EmptyTabState />
+            ) : (
+              <div className="grid gap-4 md:grid-cols-2">
+                {displayedSources.map((src) => {
+                  const isAccepted = src.status === 'accepted'
+                  return (
+                    <article
+                      key={`${src.id}-${src.status}`}
+                      className={`rounded-2xl border p-4 ${
+                        isAccepted
+                          ? 'border-[#0CA678]/25 bg-[#F8FAFC]'
+                          : 'border-[#FA5252]/25 bg-[#FFF5F5]/60'
+                      }`}
+                    >
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <span className="font-mono text-[11px] font-medium text-[#3B5BDB]">
+                          {src.domain} · {src.provider}
+                        </span>
+                        <div className="flex items-center gap-1.5">
+                          <span className="rounded-full border border-[#CBD5E1] bg-white px-2 py-0.5 font-mono text-[10px] uppercase text-[#4A5568]">
+                            {src.source_category}
+                          </span>
+                          <span
+                            className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 font-mono text-[10px] font-semibold uppercase ${
+                              isAccepted
+                                ? 'bg-[#0CA678]/15 text-[#0CA678]'
+                                : 'bg-[#FA5252]/15 text-[#B91C1C]'
+                            }`}
+                          >
+                            {isAccepted ? (
+                              <CheckCircle2 className="h-3 w-3" />
+                            ) : (
+                              <XCircle className="h-3 w-3" />
+                            )}
+                            {src.status}
+                          </span>
+                        </div>
+                      </div>
+                      <a
+                        href={src.url}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="mt-1.5 inline-flex items-center gap-1.5 text-sm font-semibold text-[#1A202C] hover:text-[#3B5BDB] hover:underline"
+                      >
+                        <span>{src.title || src.url}</span>
+                        <ExternalLink className="h-3.5 w-3.5 shrink-0" />
+                      </a>
+                      <p className="mt-2 line-clamp-2 text-xs leading-relaxed text-[#4A5568]">
+                        {src.snippet}
+                      </p>
+                      <div className="mt-3 flex flex-wrap items-center gap-3 border-t border-[#E2E8F0] pt-2 font-mono text-[10px] text-[#4A5568]">
+                        <span>Relevance: {(src.relevance_score ?? 0).toFixed(2)}</span>
+                        {src.credibility_score != null && (
+                          <span>Credibility: {src.credibility_score.toFixed(2)}</span>
+                        )}
+                      </div>
+                      <p className="mt-1.5 text-[11px] text-[#4A5568]">
+                        <strong>Reason:</strong> {src.decision_reason}
+                      </p>
+                    </article>
+                  )
+                })}
+              </div>
+            )}
+          </div>
+        )}
+
+        {activeTab === 'evidence' &&
+          (claims.length === 0 ? (
             <EmptyTabState />
           ) : (
-            <div className="grid gap-4 md:grid-cols-2">
-              {sources.map((src) => (
-                <article
-                  key={src.id}
-                  className="rounded-2xl border border-[#E2E8F0] bg-[#F8FAFC] p-4"
-                >
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="font-mono text-[11px] font-medium text-[#3B5BDB]">
-                      {src.domain}
-                    </span>
-                    <span className="rounded-full border border-[#CBD5E1] bg-white px-2 py-0.5 font-mono text-[10px] uppercase text-[#4A5568]">
-                      {src.source_type}
-                    </span>
-                  </div>
-                  <a
-                    href={src.url}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className="mt-1.5 inline-flex items-center gap-1.5 text-sm font-semibold text-[#1A202C] hover:text-[#3B5BDB] hover:underline"
+            <div className="space-y-3">
+              {claims.map((claim) => {
+                const label = claim.verification_label || claim.verification_status
+                return (
+                  <article
+                    key={claim.id}
+                    className="rounded-2xl border border-[#E2E8F0] bg-[#F8FAFC] p-4"
                   >
-                    <span>{src.title || src.url}</span>
-                    <ExternalLink className="h-3.5 w-3.5 shrink-0" />
-                  </a>
-                  <p className="mt-2 line-clamp-3 text-xs leading-relaxed text-[#4A5568]">
-                    {src.snippet}
-                  </p>
-                </article>
-              ))}
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="rounded-full bg-[#3B5BDB]/10 px-2.5 py-0.5 font-mono text-[10px] font-semibold uppercase text-[#3B5BDB]">
+                          {label}
+                        </span>
+                        {claim.entity && (
+                          <span className="rounded-full border border-[#CBD5E1] bg-white px-2 py-0.5 font-mono text-[10px] text-[#4A5568]">
+                            {claim.entity}
+                          </span>
+                        )}
+                        {claim.metric_value && (
+                          <span className="rounded-full border border-[#CBD5E1] bg-white px-2 py-0.5 font-mono text-[10px] text-[#1A202C]">
+                            {claim.metric_value}
+                          </span>
+                        )}
+                        {claim.timeframe && (
+                          <span className="font-mono text-[10px] text-[#4A5568]">
+                            {claim.timeframe}
+                          </span>
+                        )}
+                      </div>
+                      <span className="font-mono text-[11px] font-semibold text-[#0CA678]">
+                        Confidence: {(claim.confidence_score * 100).toFixed(0)}%
+                      </span>
+                    </div>
+                    <p className="mt-2 text-xs font-medium leading-relaxed text-[#1A202C]">
+                      {claim.claim_text}
+                    </p>
+                    {claim.supporting_passage && (
+                      <blockquote className="mt-2 border-l-2 border-[#3B5BDB]/40 pl-3 text-[11px] italic text-[#4A5568]">
+                        “{claim.supporting_passage}”
+                      </blockquote>
+                    )}
+                    {claim.contradiction_notes && (
+                      <p className="mt-2 text-[11px] text-[#4A5568]">
+                        {claim.contradiction_notes}
+                      </p>
+                    )}
+                  </article>
+                )
+              })}
             </div>
           ))}
 
@@ -676,7 +1109,7 @@ function EmptyTabState() {
   return (
     <div className="rounded-2xl border border-dashed border-[#CBD5E1] bg-[#F8FAFC]/80 px-6 py-10 text-center">
       <p className="text-sm text-[#4A5568]">
-        Start an investigation to view real-time agent events and verified sources.
+        Start an investigation to view real-time agent events, evaluated sources, and verified claims.
       </p>
     </div>
   )

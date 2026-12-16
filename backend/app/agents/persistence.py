@@ -13,10 +13,12 @@ from app.models.research import (
     ResearchProject,
     ResearchSource,
     ResearchTask,
+    SourceEvaluation,
     VerifiedClaim,
 )
 from app.services.llm.base import LLMResponse
 from app.services.llm.usage_tracker import record_usage
+from app.services.research.schemas import parse_published_date
 from app.services.research.url_utils import extract_domain, normalize_url
 
 
@@ -69,21 +71,37 @@ def log_agent_execution(
     tasks_completed: int,
     duration_ms: int,
     error_message: str | None = None,
+    assigned_task: str | None = None,
+    sources_retrieved: int | None = None,
+    findings_produced: int | None = None,
+    errors: list[str] | None = None,
 ) -> None:
     """Persist an AgentExecution telemetry row using a short-lived session."""
     project_uuid = uuid.UUID(project_id)
     now = _utc_now()
     db = _open_session()
     try:
+        input_summary: dict[str, Any] = {"responsibility": responsibility}
+        if assigned_task:
+            input_summary["assigned_task"] = assigned_task
+
+        output_summary: dict[str, Any] = {
+            "responsibility": responsibility,
+            "tasks_completed": max(0, tasks_completed),
+        }
+        if sources_retrieved is not None:
+            output_summary["sources_retrieved"] = max(0, sources_retrieved)
+        if findings_produced is not None:
+            output_summary["findings_produced"] = max(0, findings_produced)
+        if errors:
+            output_summary["errors"] = list(errors)
+
         execution = AgentExecution(
             project_id=project_uuid,
             agent_name=agent_name[:64],
             status=status[:32],
-            input_summary={"responsibility": responsibility},
-            output_summary={
-                "responsibility": responsibility,
-                "tasks_completed": max(0, tasks_completed),
-            },
+            input_summary=input_summary,
+            output_summary=output_summary,
             error_message=error_message,
             started_at=now,
             completed_at=now,
@@ -145,22 +163,61 @@ def save_sources_and_findings(
             url = str(src.get("url") or "").strip()
             if not url:
                 continue
-            norm_url = str(src.get("normalized_url") or normalize_url(url))
+            norm_url = str(
+                src.get("canonical_url") or src.get("normalized_url") or normalize_url(url)
+            )
             if not norm_url:
                 continue
             if norm_url in source_id_by_norm:
                 src["id"] = str(source_id_by_norm[norm_url])
                 continue
 
+            published_at = parse_published_date(
+                src.get("published_at") or src.get("published_date")
+            )
             source_row = ResearchSource(
                 project_id=project_uuid,
                 url=url,
                 normalized_url=norm_url,
+                canonical_url=norm_url,
                 title=src.get("title"),
                 domain=str(src.get("domain") or extract_domain(url))[:255],
+                published_at=published_at,
                 snippet=src.get("snippet"),
                 raw_content=src.get("raw_content"),
                 source_type=str(src.get("source_type") or "web"),
+                source_category=(
+                    str(src.get("source_category"))[:32]
+                    if src.get("source_category")
+                    else None
+                ),
+                provider=(
+                    str(src.get("provider"))[:64] if src.get("provider") else None
+                ),
+                author=str(src.get("author")) if src.get("author") else None,
+                publisher=(
+                    str(src.get("publisher"))[:255] if src.get("publisher") else None
+                ),
+                relevance_score=(
+                    float(src["relevance_score"])
+                    if src.get("relevance_score") is not None
+                    else None
+                ),
+                credibility_score=(
+                    float(src["credibility_score"])
+                    if src.get("credibility_score") is not None
+                    else None
+                ),
+                decision_reason=(
+                    str(src.get("decision_reason"))
+                    if src.get("decision_reason")
+                    else None
+                ),
+                credibility_breakdown=(
+                    src.get("credibility")
+                    if isinstance(src.get("credibility"), dict)
+                    else None
+                ),
             )
             db.add(source_row)
             db.flush()
@@ -222,6 +279,87 @@ def save_sources_and_findings(
         db.close()
 
 
+def save_source_evaluations(
+    project_id: str,
+    evaluations: list[dict[str, Any]],
+) -> None:
+    """Persist accepted and rejected source evaluation audit rows for traceability."""
+    if not evaluations:
+        return
+    project_uuid = uuid.UUID(project_id)
+    db = _open_session()
+    try:
+        existing_rows = db.scalars(
+            select(SourceEvaluation).where(SourceEvaluation.project_id == project_uuid)
+        ).all()
+        seen_keys = {
+            (row.canonical_url, row.status, row.decision_reason)
+            for row in existing_rows
+        }
+
+        for item in evaluations:
+            url = str(item.get("url") or "").strip()
+            if not url:
+                continue
+            canonical = str(
+                item.get("canonical_url")
+                or item.get("normalized_url")
+                or normalize_url(url)
+            ).strip()
+            if not canonical:
+                continue
+            status_val = str(item.get("status") or "rejected").strip().lower()
+            if status_val not in {"accepted", "rejected"}:
+                status_val = "rejected"
+            decision_reason = str(item.get("decision_reason") or "").strip() or (
+                "Accepted by SourceRelevanceEngine."
+                if status_val == "accepted"
+                else "Rejected by SourceRelevanceEngine."
+            )
+            dedup_key = (canonical, status_val, decision_reason)
+            if dedup_key in seen_keys:
+                continue
+            seen_keys.add(dedup_key)
+
+            rel_score = max(0.0, min(1.0, float(item.get("relevance_score") or 0.0)))
+            raw_cred = item.get("credibility_score")
+            cred_score = (
+                max(0.0, min(1.0, float(raw_cred))) if raw_cred is not None else None
+            )
+            published_at = parse_published_date(
+                item.get("published_at") or item.get("published_date")
+            )
+            cred_breakdown = item.get("credibility")
+            if not isinstance(cred_breakdown, dict):
+                cred_breakdown = None
+
+            row = SourceEvaluation(
+                project_id=project_uuid,
+                url=url,
+                canonical_url=canonical,
+                title=item.get("title"),
+                domain=str(item.get("domain") or extract_domain(url))[:255],
+                snippet=item.get("snippet"),
+                source_category=str(item.get("source_category") or "web")[:32],
+                provider=str(item.get("provider") or "web")[:64],
+                published_at=published_at,
+                author=str(item.get("author")) if item.get("author") else None,
+                publisher=(
+                    str(item.get("publisher"))[:255] if item.get("publisher") else None
+                ),
+                status=status_val,
+                relevance_score=rel_score,
+                credibility_score=cred_score,
+                decision_reason=decision_reason,
+                credibility_breakdown=cred_breakdown,
+            )
+            db.add(row)
+
+        db.commit()
+    finally:
+        db.close()
+
+
 _ALLOWED_VERIFICATION_STATUSES = frozenset(
     {"supported", "partially_supported", "unsupported", "contradicted"}
 )
@@ -256,20 +394,50 @@ def save_verified_claims(
         source_id_by_norm = {src.normalized_url: str(src.id) for src in sources}
 
         for item in claims:
-            supporting_url = str(item.get("supporting_url") or "").strip()
-            supporting_ids: list[str] = []
+            supporting_url = str(
+                item.get("supporting_url") or item.get("source_url") or ""
+            ).strip()
+            supporting_ids: list[str] = [
+                str(sid) for sid in (item.get("supporting_source_ids") or []) if sid
+            ]
             if supporting_url:
                 matched_id = source_id_by_norm.get(normalize_url(supporting_url))
-                if matched_id:
+                if matched_id and matched_id not in supporting_ids:
                     supporting_ids.append(matched_id)
 
             raw_score = float(item.get("confidence_score") or 0.0)
             clamped_score = max(0.0, min(1.0, raw_score))
+            raw_verdict = str(
+                item.get("verdict")
+                or item.get("verification_label")
+                or "unsupported"
+            )
             claim_row = VerifiedClaim(
                 project_id=project_uuid,
                 claim_text=str(item.get("claim_text") or ""),
-                verification_status=_normalize_verdict(
-                    str(item.get("verdict") or "unsupported")
+                verification_status=_normalize_verdict(raw_verdict),
+                verification_label=(
+                    str(item.get("verification_label"))[:32]
+                    if item.get("verification_label")
+                    else None
+                ),
+                claim_key=(
+                    str(item.get("claim_id"))[:64] if item.get("claim_id") else None
+                ),
+                entity=str(item.get("entity"))[:255] if item.get("entity") else None,
+                metric_value=(
+                    str(item.get("metric_value"))[:128]
+                    if item.get("metric_value")
+                    else None
+                ),
+                timeframe=(
+                    str(item.get("timeframe"))[:64] if item.get("timeframe") else None
+                ),
+                source_url=supporting_url or None,
+                supporting_passage=(
+                    str(item.get("supporting_passage"))
+                    if item.get("supporting_passage")
+                    else None
                 ),
                 supporting_source_ids=supporting_ids,
                 contradiction_notes=str(item.get("notes") or "") or None,
@@ -368,6 +536,32 @@ def save_generated_report(
             "citations": report_row.citations,
             "created_at": report_row.created_at.isoformat(),
         }
+    finally:
+        db.close()
+
+
+def update_report_quality_evaluation(
+    report_id: str,
+    quality_evaluation: dict[str, Any],
+) -> None:
+    """Persist Phase 5 quality evaluation metadata into GeneratedReport.structured_sections."""
+    try:
+        report_uuid = uuid.UUID(report_id)
+    except ValueError:
+        return
+    db = _open_session()
+    try:
+        report_row = db.get(GeneratedReport, report_uuid)
+        if report_row is None:
+            return
+        sections = (
+            dict(report_row.structured_sections)
+            if isinstance(report_row.structured_sections, dict)
+            else {}
+        )
+        sections["_quality_evaluation"] = quality_evaluation
+        report_row.structured_sections = sections
+        db.commit()
     finally:
         db.close()
 

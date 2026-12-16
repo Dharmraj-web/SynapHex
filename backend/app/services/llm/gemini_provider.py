@@ -13,8 +13,11 @@ from tenacity import (
     wait_exponential,
 )
 
+from app.core.cache import TTLCache
 from app.core.config import settings
 from app.services.llm.base import BaseLLMProvider, LLMResponse
+
+_EMBEDDING_CACHE: TTLCache[list[float]] = TTLCache(max_entries=512, ttl_seconds=900.0)
 
 
 def _is_transient_gemini_error(exc: BaseException) -> bool:
@@ -174,6 +177,11 @@ class GeminiProvider(BaseLLMProvider):
         )
 
     async def embed_text(self, text: str) -> list[float]:
+        cache_key = f"{self._embedding_model}:{text}"
+        cached = _EMBEDDING_CACHE.get(cache_key)
+        if cached is not None:
+            return list(cached)
+
         client = self._get_client()
         config = types.EmbedContentConfig(output_dimensionality=768)
 
@@ -187,4 +195,6 @@ class GeminiProvider(BaseLLMProvider):
         embeddings = getattr(result, "embeddings", None) or []
         if not embeddings:
             raise RuntimeError("Gemini embedding API returned no vectors.")
-        return list(embeddings[0].values)
+        vector = list(embeddings[0].values)
+        _EMBEDDING_CACHE.set(cache_key, vector)
+        return vector

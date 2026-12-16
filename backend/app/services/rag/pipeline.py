@@ -2,7 +2,7 @@ import os
 from typing import Any
 from uuid import UUID
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.core.database import SessionLocal, get_engine
@@ -13,6 +13,7 @@ from app.services.rag.extractor import (
     extract_text_from_bytes,
     extract_text_from_path,
 )
+from app.services.research.content_sanitizer import sandbox_untrusted_text
 
 
 def _open_session() -> Session:
@@ -193,3 +194,82 @@ async def answer_document_question(
         "references": references,
         "source_references": references,
     }
+
+
+async def retrieve_user_document_sources(
+    user_id: str,
+    query: str,
+    project_id: str | None = None,
+    top_k: int = 4,
+) -> list[dict[str, Any]]:
+    """Retrieve user-isolated pgvector document chunks normalized as research sources."""
+    if not user_id or not query.strip():
+        return []
+    try:
+        user_uuid = UUID(user_id)
+    except ValueError:
+        return []
+
+    provider = get_llm_provider()
+    query_embedding = await provider.embed_text(query)
+
+    db = _open_session()
+    try:
+        stmt = (
+            select(DocumentChunk, Document)
+            .join(Document, DocumentChunk.document_id == Document.id)
+            .where(
+                DocumentChunk.user_id == user_uuid,
+                Document.user_id == user_uuid,
+                Document.processing_status == "ready",
+            )
+            .order_by(DocumentChunk.embedding.cosine_distance(query_embedding))
+            .limit(top_k)
+        )
+        rows = db.execute(stmt).all()
+    finally:
+        db.close()
+
+    doc_sources: list[dict[str, Any]] = []
+    seen_doc_ids: set[str] = set()
+    for chunk, doc in rows:
+        doc_url = f"doc://{doc.id}"
+        if doc_url in seen_doc_ids:
+            # Append extra matching chunk excerpt to existing doc entry
+            for existing in doc_sources:
+                if existing["url"] == doc_url:
+                    existing["content"] = f"{existing['content']}\n\n{chunk.content}"[:3000]
+                    existing["raw_content"] = sandbox_untrusted_text(
+                        existing["content"], source_url=doc_url, max_chars=2500
+                    )
+                    break
+            continue
+
+        seen_doc_ids.add(doc_url)
+        doc_sources.append(
+            {
+                "url": doc_url,
+                "canonical_url": doc_url,
+                "normalized_url": doc_url,
+                "title": f"Private Document: {doc.filename}",
+                "domain": "internal_document",
+                "snippet": chunk.content[:350],
+                "content": chunk.content,
+                "raw_content": sandbox_untrusted_text(
+                    chunk.content, source_url=doc_url, max_chars=2500
+                ),
+                "source_type": "document",
+                "source_category": "research",
+                "provider": "private_rag",
+                "author": "User Knowledge Base",
+                "publisher": doc.filename,
+                "status": "accepted",
+                "relevance_score": 0.9,
+                "credibility_score": 0.9,
+                "decision_reason": (
+                    f"Accepted private RAG document '{doc.filename}' (chunk #{chunk.chunk_index}) "
+                    "matching user-scoped pgvector retrieval."
+                ),
+            }
+        )
+    return doc_sources

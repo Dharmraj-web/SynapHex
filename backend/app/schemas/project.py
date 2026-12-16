@@ -61,6 +61,10 @@ class AgentExecutionResponse(BaseModel):
     responsibility: str
     status: str
     tasks_completed: int
+    assigned_task: str | None = None
+    sources_retrieved: int | None = None
+    findings_produced: int | None = None
+    errors: list[str] | None = None
     error_message: str | None = None
     duration_ms: int | None = None
     started_at: datetime | None = None
@@ -77,6 +81,116 @@ class ResearchSourceResponse(BaseModel):
     published_at: datetime | None = None
     snippet: str
     source_type: str
+    canonical_url: str | None = None
+    source_category: str | None = None
+    provider: str | None = None
+    author: str | None = None
+    publisher: str | None = None
+    relevance_score: float | None = None
+    credibility_score: float | None = None
+    decision_reason: str | None = None
+    credibility_breakdown: dict[str, Any] | None = None
+
+
+class SourceEvaluationResponse(BaseModel):
+    """Serialized evaluation audit record for an accepted or rejected candidate source."""
+
+    id: str
+    url: str
+    canonical_url: str
+    title: str
+    domain: str
+    snippet: str
+    source_category: str
+    provider: str
+    published_at: datetime | None = None
+    author: str | None = None
+    publisher: str | None = None
+    status: str
+    relevance_score: float
+    credibility_score: float | None = None
+    decision_reason: str
+    credibility_breakdown: dict[str, Any] | None = None
+    evaluated_at: datetime | None = None
+
+
+class SourceEvaluationsSummaryResponse(BaseModel):
+    """Project-level source discovery, filtering, and credibility audit summary."""
+
+    project_id: str
+    discovered_count: int
+    accepted_count: int
+    rejected_count: int
+    evaluations: list[SourceEvaluationResponse]
+
+
+class VerifiedClaimResponse(BaseModel):
+    """Serialized evidence claim with verification status and source links."""
+
+    id: str
+    claim_id: str | None = None
+    claim_text: str
+    verification_status: str
+    verification_label: str | None = None
+    entity: str | None = None
+    metric_value: str | None = None
+    timeframe: str | None = None
+    source_url: str | None = None
+    supporting_passage: str | None = None
+    supporting_source_ids: list[str] = Field(default_factory=list)
+    contradiction_notes: str | None = None
+    confidence_score: float
+    created_at: datetime | None = None
+
+
+class KnowledgeGraphNode(BaseModel):
+    id: str
+    label: str
+    type: str
+    metadata: dict[str, Any] = Field(default_factory=dict)
+
+
+class KnowledgeGraphEdge(BaseModel):
+    id: str
+    source: str
+    target: str
+    relation: str
+
+
+class KnowledgeGraphResponse(BaseModel):
+    project_id: str
+    nodes: list[KnowledgeGraphNode]
+    edges: list[KnowledgeGraphEdge]
+
+
+class ReportAskRequest(BaseModel):
+    question: str = Field(..., min_length=2, max_length=2000)
+
+
+class ReportAskResponse(BaseModel):
+    project_id: str
+    question: str
+    answer: str
+    citations: list[ReportCitationResponse] = Field(default_factory=list)
+
+
+class ComparedReportItem(BaseModel):
+    project_id: str
+    title: str
+    query: str
+    version: int
+    executive_summary: str
+    quality_score: float | None = None
+    quality_gate: str | None = None
+    citations_count: int
+    claims_count: int
+    key_topics: list[str] = Field(default_factory=list)
+
+
+class ReportComparisonResponse(BaseModel):
+    reports: list[ComparedReportItem]
+    overlapping_topics: list[str] = Field(default_factory=list)
+    divergences: list[str] = Field(default_factory=list)
 
 
 class ReportCitationResponse(BaseModel):
@@ -86,6 +200,10 @@ class ReportCitationResponse(BaseModel):
     title: str
     url: str
     domain: str
+    source_category: str | None = None
+    credibility_score: float | None = None
+    provider: str | None = None
+    supporting_passage: str | None = None
 
 
 class GeneratedReportResponse(BaseModel):
@@ -98,4 +216,5 @@ class GeneratedReportResponse(BaseModel):
     executive_summary: str
     structured_sections: dict[str, Any]
     citations: list[ReportCitationResponse]
+    quality_evaluation: dict[str, Any] | None = None
     created_at: datetime

@@ -17,6 +17,25 @@ def _validate_extension(filename: str) -> str:
 
 
 def _extract_pdf_text(source: str | BytesIO) -> str:
+    try:
+        import fitz  # PyMuPDF
+
+        if isinstance(source, BytesIO):
+            doc = fitz.open(stream=source.getvalue(), filetype="pdf")
+        else:
+            doc = fitz.open(source)
+        try:
+            pages = [(page.get_text("text") or "").strip() for page in doc]
+            extracted = "\n\n".join(p for p in pages if p)
+            if extracted:
+                return extracted
+        finally:
+            doc.close()
+    except ImportError:
+        pass
+    except Exception:
+        pass
+
     reader = PdfReader(source)
     pages = [(page.extract_text() or "").strip() for page in reader.pages]
     return "\n\n".join(p for p in pages if p)

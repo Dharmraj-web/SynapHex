@@ -3,13 +3,24 @@ from fpdf import FPDF
 from app.models.research import GeneratedReport
 
 _SECTION_ORDER = [
-    ("introduction", "1. Introduction"),
-    ("methodology", "2. Methodology"),
-    ("findings", "3. Research Findings"),
-    ("data_analysis", "4. Data Analysis"),
-    ("opportunities", "5. Opportunities"),
-    ("challenges", "6. Challenges"),
-    ("conclusion", "7. Conclusion"),
+    ("metadata", "Report Metadata"),
+    ("objectives", "1. Objectives"),
+    ("questions", "2. Research Questions"),
+    ("introduction", "3. Introduction"),
+    ("background", "4. Background"),
+    ("methodology", "5. Methodology"),
+    ("findings", "6. Detailed Findings"),
+    ("data_analysis", "7. Statistical & Data Analysis"),
+    ("comparative_analysis", "8. Comparative Analysis"),
+    ("contradictory_evidence", "9. Contradictory Evidence"),
+    ("stakeholder_perspectives", "10. Stakeholder Perspectives"),
+    ("opportunities", "11. Opportunities"),
+    ("challenges", "12. Risks & Challenges"),
+    ("implications", "13. Implications"),
+    ("conclusion", "14. Key Conclusions"),
+    ("limitations", "15. Limitations"),
+    ("research_gaps", "16. Research Gaps"),
+    ("appendix", "17. Appendix"),
 ]
 
 _UNICODE_REPLACEMENTS = str.maketrans(

@@ -168,8 +168,7 @@ export function HistoryPage() {
         >
           <Info className="h-4 w-4 shrink-0 text-[#3B5BDB]" />
           <span>
-            Backend API not connected yet (Phase 3). Showing empty research
-            history.
+            Backend API is currently unreachable. Showing empty research history.
           </span>
         </div>
       )}

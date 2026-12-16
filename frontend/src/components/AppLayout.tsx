@@ -2,6 +2,7 @@ import { useState, type ReactNode } from 'react'
 import { Link, NavLink, Outlet } from 'react-router-dom'
 import {
   FolderOpen,
+  GitCompare,
   History,
   LayoutDashboard,
   LogOut,
@@ -33,6 +34,11 @@ const NAV_ITEMS = [
     label: 'Research History',
     to: '/history',
     icon: History,
+  },
+  {
+    label: 'Compare Reports',
+    to: '/compare',
+    icon: GitCompare,
   },
 ] as const
 

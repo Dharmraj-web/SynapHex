@@ -8,6 +8,7 @@ from app.models.research import (
     ResearchProject,
     ResearchSource,
     ResearchTask,
+    SourceEvaluation,
     UsageRecord,
     VerifiedClaim,
 )
@@ -21,6 +22,7 @@ __all__ = [
     "ResearchTask",
     "AgentExecution",
     "ResearchSource",
+    "SourceEvaluation",
     "ResearchFinding",
     "VerifiedClaim",
     "GeneratedReport",

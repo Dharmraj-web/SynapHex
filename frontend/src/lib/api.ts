@@ -40,7 +40,7 @@ export async function apiRequest<T>(
     })
   } catch {
     throw new ApiError(
-      'Unable to reach Synaphex backend API. Start the FastAPI server (Phase 3) to authenticate.',
+      'Unable to reach Synaphex backend API. Ensure the FastAPI server is running to authenticate.',
     )
   }
 

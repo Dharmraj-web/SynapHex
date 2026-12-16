@@ -3,7 +3,22 @@ from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 T = TypeVar("T")
 
-_TRACKING_EXACT_PARAMS = frozenset({"fbclid", "gclid", "ref"})
+_TRACKING_EXACT_PARAMS = frozenset(
+    {
+        "fbclid",
+        "gclid",
+        "ref",
+        "mc_cid",
+        "mc_eid",
+        "igshid",
+        "yclid",
+        "msclkid",
+        "mkt_tok",
+        "_ga",
+        "_gl",
+        "si",
+    }
+)
 
 
 def normalize_url(url: str) -> str:
@@ -60,11 +75,15 @@ def deduplicate_results(items: list[T]) -> list[T]:
 
     for item in items:
         if isinstance(item, dict):
-            raw_norm = item.get("normalized_url") or normalize_url(
-                str(item.get("url", ""))
+            raw_norm = (
+                item.get("canonical_url")
+                or item.get("normalized_url")
+                or normalize_url(str(item.get("url", "")))
             )
         else:
-            norm_attr: Any = getattr(item, "normalized_url", None)
+            norm_attr: Any = getattr(item, "canonical_url", None) or getattr(
+                item, "normalized_url", None
+            )
             if isinstance(norm_attr, str) and norm_attr:
                 raw_norm = norm_attr
             else:

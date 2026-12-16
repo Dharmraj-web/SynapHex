@@ -1,6 +1,14 @@
-from typing import Any, TypedDict
+from typing import Any, Literal, TypedDict
 
 from pydantic import BaseModel, Field
+
+
+ResearcherRoleType = Literal[
+    "web_researcher",
+    "academic_researcher",
+    "news_researcher",
+    "domain_researcher",
+]
 
 
 class SubTaskPlan(BaseModel):
@@ -9,12 +17,15 @@ class SubTaskPlan(BaseModel):
     sub_question: str
     search_query: str
     agent_focus: str
+    researcher_role: str = "web_researcher"
+    priority: int = 1
 
 
 class PlannerOutput(BaseModel):
-    """Structured plan containing 3-4 focused research sub-tasks."""
+    """Structured plan containing focused research sub-tasks with role assignments."""
 
     sub_tasks: list[SubTaskPlan] = Field(default_factory=list)
+    query_domain: str = "general"
 
 
 class FindingItem(BaseModel):
@@ -24,6 +35,26 @@ class FindingItem(BaseModel):
     finding_text: str
     confidence_level: str
     source_url: str
+
+
+class AgentFinding(FindingItem):
+    """Structured handoff finding produced by a specialized researcher agent."""
+
+    agent_role: str = "Specialized Researchers"
+    task_id: str | None = None
+    supporting_passage: str = ""
+
+
+class AgentTrace(BaseModel):
+    """Structured execution trace for any logical agent role."""
+
+    agent_name: str
+    assigned_task: str
+    sources_retrieved: int = 0
+    findings_produced: int = 0
+    status: str = "completed"
+    errors: list[str] = Field(default_factory=list)
+    duration_ms: int = 0
 
 
 class ResearcherOutput(BaseModel):
@@ -77,6 +108,33 @@ class ReportSectionsOutput(BaseModel):
     opportunities: str
     challenges: str
     conclusion: str
+    objectives: str = ""
+    background: str = ""
+    comparative_analysis: str = ""
+    contradictory_evidence: str = ""
+    stakeholder_perspectives: str = ""
+    implications: str = ""
+    limitations: str = ""
+    research_gaps: str = ""
+    appendix: str = ""
+
+
+class ContradictionItem(BaseModel):
+    """Structured record of conflicting evidence across reliable sources."""
+
+    topic: str
+    claim_a: str
+    source_a_url: str
+    claim_b: str
+    source_b_url: str
+    conflict_reason: str
+    analysis: str
+
+
+class ContradictionDetectorOutput(BaseModel):
+    """Output produced by the Contradiction Detector agent."""
+
+    contradictions: list[ContradictionItem] = Field(default_factory=list)
 
 
 class ResearchState(TypedDict, total=False):
@@ -86,14 +144,29 @@ class ResearchState(TypedDict, total=False):
     user_id: str
     query: str
     depth: str
+    mode: str
+    language: str
+    include_rag: bool
+    source_preferences: list[str]
     max_review_loops: int
     review_iteration: int
+    max_execution_seconds: int
+    token_budget: int
+    api_call_limit: int
     plan: list[dict[str, Any]]
     sources: list[dict[str, Any]]
+    source_evaluations: list[dict[str, Any]]
+    rejected_sources: list[dict[str, Any]]
+    source_metrics: dict[str, int]
     findings: list[dict[str, Any]]
     analysis: dict[str, Any]
     verified_claims: list[dict[str, Any]]
+    contradictions: list[dict[str, Any]]
     review: dict[str, Any]
+    quality_evaluation: dict[str, Any]
     report: dict[str, Any]
+    agent_traces: list[dict[str, Any]]
+    limitations: list[str]
+    budget_state: dict[str, Any]
     events: list[dict[str, Any]]
     errors: list[str]

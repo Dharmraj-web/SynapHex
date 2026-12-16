@@ -1,7 +1,7 @@
 import asyncio
 import json
 import time
-from typing import Any
+from typing import Any, Literal
 import uuid
 
 from fastapi import (
@@ -22,25 +22,40 @@ from sqlalchemy.orm import Session, sessionmaker
 from app.agents.graph import run_research_pipeline
 from app.api.deps import get_current_user
 from app.core.database import SessionLocal, get_db, get_engine
+from app.core.runtime_state import is_run_active, request_cancellation
 from app.core.security import decode_access_token
 from app.models.research import (
     AgentExecution,
     GeneratedReport,
+    ResearchConversation,
     ResearchFinding,
     ResearchProject,
     ResearchSource,
+    SourceEvaluation,
+    VerifiedClaim,
 )
 from app.models.user import User
 from app.schemas.project import (
     AgentExecutionResponse,
+    ComparedReportItem,
     GeneratedReportResponse,
+    KnowledgeGraphResponse,
     ProjectCreate,
     ProjectResponse,
     ProjectRunResponse,
+    ReportAskRequest,
+    ReportAskResponse,
     ReportCitationResponse,
+    ReportComparisonResponse,
     ResearchSourceResponse,
+    SourceEvaluationResponse,
+    SourceEvaluationsSummaryResponse,
+    VerifiedClaimResponse,
 )
-from app.services.export import render_report_pdf
+from app.services.export import render_report_docx, render_report_pdf
+from app.services.llm import get_llm_provider, record_usage
+from app.services.research.knowledge_graph import build_knowledge_graph
+from app.services.research.relevance import _tokenize
 
 router = APIRouter()
 
@@ -84,18 +99,22 @@ def _get_user_project_or_404(
 
 
 def _serialize_execution(row: AgentExecution) -> dict[str, Any]:
+    in_sum = row.input_summary or {}
+    out_sum = row.output_summary or {}
     return {
         "id": str(row.id),
         "agent_name": row.agent_name,
         "responsibility": str(
-            (row.output_summary or {}).get("responsibility")
-            or (row.input_summary or {}).get("responsibility")
+            out_sum.get("responsibility")
+            or in_sum.get("responsibility")
             or ""
         ),
         "status": row.status,
-        "tasks_completed": int(
-            (row.output_summary or {}).get("tasks_completed") or 0
-        ),
+        "tasks_completed": int(out_sum.get("tasks_completed") or 0),
+        "assigned_task": in_sum.get("assigned_task"),
+        "sources_retrieved": out_sum.get("sources_retrieved"),
+        "findings_produced": out_sum.get("findings_produced"),
+        "errors": out_sum.get("errors"),
         "error_message": row.error_message,
         "duration_ms": row.duration_ms,
         "started_at": row.started_at.isoformat() if row.started_at else None,
@@ -112,6 +131,56 @@ def _serialize_source(row: ResearchSource) -> dict[str, Any]:
         "published_at": row.published_at.isoformat() if row.published_at else None,
         "snippet": row.snippet or "",
         "source_type": row.source_type,
+        "canonical_url": row.canonical_url or row.normalized_url,
+        "source_category": row.source_category,
+        "provider": row.provider,
+        "author": row.author,
+        "publisher": row.publisher,
+        "relevance_score": row.relevance_score,
+        "credibility_score": row.credibility_score,
+        "decision_reason": row.decision_reason,
+        "credibility_breakdown": row.credibility_breakdown,
+    }
+
+
+def _serialize_source_evaluation(row: SourceEvaluation) -> dict[str, Any]:
+    return {
+        "id": str(row.id),
+        "url": row.url,
+        "canonical_url": row.canonical_url,
+        "title": row.title or row.url,
+        "domain": row.domain or "",
+        "snippet": row.snippet or "",
+        "source_category": row.source_category,
+        "provider": row.provider,
+        "published_at": row.published_at.isoformat() if row.published_at else None,
+        "author": row.author,
+        "publisher": row.publisher,
+        "status": row.status,
+        "relevance_score": row.relevance_score,
+        "credibility_score": row.credibility_score,
+        "decision_reason": row.decision_reason,
+        "credibility_breakdown": row.credibility_breakdown,
+        "evaluated_at": row.evaluated_at.isoformat() if row.evaluated_at else None,
+    }
+
+
+def _serialize_verified_claim(row: VerifiedClaim) -> dict[str, Any]:
+    return {
+        "id": str(row.id),
+        "claim_id": row.claim_key or str(row.id),
+        "claim_text": row.claim_text,
+        "verification_status": row.verification_status,
+        "verification_label": row.verification_label or row.verification_status,
+        "entity": row.entity,
+        "metric_value": row.metric_value,
+        "timeframe": row.timeframe,
+        "source_url": row.source_url,
+        "supporting_passage": row.supporting_passage,
+        "supporting_source_ids": list(row.supporting_source_ids or []),
+        "contradiction_notes": row.contradiction_notes,
+        "confidence_score": row.confidence_score,
+        "created_at": row.created_at.isoformat() if row.created_at else None,
     }
 
 
@@ -204,6 +273,97 @@ def list_projects(
     return list(projects)
 
 
+@router.get("/compare", response_model=ReportComparisonResponse)
+def compare_project_reports(
+    ids: str = Query(..., description="Comma-separated project UUIDs to compare"),
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> ReportComparisonResponse:
+    """Compare two or more user-owned completed research reports side-by-side."""
+    raw_ids = [item.strip() for item in ids.split(",") if item.strip()]
+    if len(raw_ids) < 2:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Provide at least two project IDs to compare.",
+        )
+
+    compared: list[ComparedReportItem] = []
+    topic_sets: list[set[str]] = []
+
+    for raw_id in raw_ids[:5]:
+        try:
+            pid = uuid.UUID(raw_id)
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"Invalid project UUID '{raw_id}'.",
+            ) from exc
+
+        project = _get_user_project_or_404(db, pid, current_user.id)
+        report = db.scalar(
+            select(GeneratedReport)
+            .where(GeneratedReport.project_id == project.id)
+            .order_by(GeneratedReport.version.desc())
+        )
+        if report is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"Generated report not found for project '{project.id}'.",
+            )
+        claims_count = len(
+            db.scalars(
+                select(VerifiedClaim.id).where(VerifiedClaim.project_id == project.id)
+            ).all()
+        )
+        sections = (
+            dict(report.structured_sections)
+            if isinstance(report.structured_sections, dict)
+            else {}
+        )
+        q_eval = sections.get("_quality_evaluation") or {}
+        tokens = set(
+            _tokenize(
+                f"{project.title} {report.executive_summary} {sections.get('findings', '')}"
+            )
+        )
+        top_tokens = sorted(tokens)[:12]
+        topic_sets.append(tokens)
+
+        compared.append(
+            ComparedReportItem(
+                project_id=str(project.id),
+                title=project.title,
+                query=project.query,
+                version=report.version,
+                executive_summary=report.executive_summary,
+                quality_score=q_eval.get("overall_score"),
+                quality_gate=q_eval.get("quality_gate"),
+                citations_count=len(report.citations or []),
+                claims_count=claims_count,
+                key_topics=top_tokens,
+            )
+        )
+
+    overlap = sorted(set.intersection(*topic_sets))[:15] if topic_sets else []
+    divergences: list[str] = []
+    scores = [c.quality_score for c in compared if c.quality_score is not None]
+    if len(scores) >= 2 and max(scores) - min(scores) >= 5.0:
+        divergences.append(
+            f"Quality score spread of {max(scores) - min(scores):.1f} points across compared reports."
+        )
+    cit_counts = [c.citations_count for c in compared]
+    if cit_counts and max(cit_counts) != min(cit_counts):
+        divergences.append(
+            f"Citation depth differs ({min(cit_counts)} vs {max(cit_counts)} cited sources)."
+        )
+
+    return ReportComparisonResponse(
+        reports=compared,
+        overlapping_topics=overlap,
+        divergences=divergences,
+    )
+
+
 @router.get("/{project_id}", response_model=ProjectResponse)
 def get_project(
     project_id: uuid.UUID,
@@ -240,14 +400,44 @@ def run_project(
 ) -> ProjectRunResponse:
     """Schedule the autonomous multi-agent LangGraph pipeline for a project."""
     project = _get_user_project_or_404(db, project_id, current_user.id)
+    pid_str = str(project.id)
+    if is_run_active(pid_str) or project.status in {
+        "planning",
+        "researching",
+        "analyzing",
+        "reviewing",
+    }:
+        return ProjectRunResponse(project_id=pid_str, status="already_running")
+
     background_tasks.add_task(
         run_research_pipeline,
-        str(project.id),
+        pid_str,
         str(current_user.id),
         project.query,
         project.config,
     )
-    return ProjectRunResponse(project_id=str(project.id), status="started")
+    return ProjectRunResponse(project_id=pid_str, status="started")
+
+
+@router.post(
+    "/{project_id}/cancel",
+    response_model=ProjectRunResponse,
+    status_code=status.HTTP_200_OK,
+)
+def cancel_project(
+    project_id: uuid.UUID,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> ProjectRunResponse:
+    """Cancel an active research run and mark the project stopped."""
+    project = _get_user_project_or_404(db, project_id, current_user.id)
+    pid_str = str(project.id)
+    request_cancellation(pid_str)
+    if project.status in {"pending", "planning", "researching", "analyzing", "reviewing"}:
+        project.status = "failed"
+        project.error_message = "Cancelled by user."
+        db.commit()
+    return ProjectRunResponse(project_id=pid_str, status="cancelled")
 
 
 @router.get(
@@ -291,6 +481,222 @@ def list_project_sources(
 
 
 @router.get(
+    "/{project_id}/sources/evaluations",
+    response_model=SourceEvaluationsSummaryResponse,
+)
+def list_project_source_evaluations(
+    project_id: uuid.UUID,
+    status_filter: Literal["accepted", "rejected"] | None = Query(
+        default=None, alias="status"
+    ),
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> SourceEvaluationsSummaryResponse:
+    """List accepted and rejected source evaluation records for a user-owned project."""
+    project = _get_user_project_or_404(db, project_id, current_user.id)
+    all_rows = db.scalars(
+        select(SourceEvaluation)
+        .where(SourceEvaluation.project_id == project.id)
+        .order_by(SourceEvaluation.evaluated_at.asc())
+    ).all()
+
+    accepted_count = sum(1 for row in all_rows if row.status == "accepted")
+    rejected_count = sum(1 for row in all_rows if row.status == "rejected")
+    filtered = (
+        [row for row in all_rows if row.status == status_filter]
+        if status_filter is not None
+        else all_rows
+    )
+
+    return SourceEvaluationsSummaryResponse(
+        project_id=str(project.id),
+        discovered_count=len(all_rows),
+        accepted_count=accepted_count,
+        rejected_count=rejected_count,
+        evaluations=[
+            SourceEvaluationResponse(**_serialize_source_evaluation(row))
+            for row in filtered
+        ],
+    )
+
+
+@router.get(
+    "/{project_id}/claims",
+    response_model=list[VerifiedClaimResponse],
+)
+def list_project_claims(
+    project_id: uuid.UUID,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> list[VerifiedClaimResponse]:
+    """List verified claims and evidence provenance for a user-owned project."""
+    project = _get_user_project_or_404(db, project_id, current_user.id)
+    rows = db.scalars(
+        select(VerifiedClaim)
+        .where(VerifiedClaim.project_id == project.id)
+        .order_by(VerifiedClaim.created_at.asc())
+    ).all()
+    return [VerifiedClaimResponse(**_serialize_verified_claim(row)) for row in rows]
+
+
+@router.get(
+    "/{project_id}/knowledge-graph",
+    response_model=KnowledgeGraphResponse,
+)
+def get_project_knowledge_graph(
+    project_id: uuid.UUID,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> KnowledgeGraphResponse:
+    """Extract an entity-claim-source knowledge graph for a user-owned project."""
+    project = _get_user_project_or_404(db, project_id, current_user.id)
+    sources = [
+        _serialize_source(r)
+        for r in db.scalars(
+            select(ResearchSource).where(ResearchSource.project_id == project.id)
+        ).all()
+    ]
+    claims = [
+        _serialize_verified_claim(r)
+        for r in db.scalars(
+            select(VerifiedClaim).where(VerifiedClaim.project_id == project.id)
+        ).all()
+    ]
+    findings = [
+        _serialize_finding(r)
+        for r in db.scalars(
+            select(ResearchFinding).where(ResearchFinding.project_id == project.id)
+        ).all()
+    ]
+    graph_data = build_knowledge_graph(
+        query=project.query,
+        sources=sources,
+        claims=claims,
+        findings=findings,
+    )
+    return KnowledgeGraphResponse(
+        project_id=str(project.id),
+        nodes=graph_data["nodes"],
+        edges=graph_data["edges"],
+    )
+
+
+@router.post(
+    "/{project_id}/report/ask",
+    response_model=ReportAskResponse,
+)
+async def ask_project_report(
+    project_id: uuid.UUID,
+    payload: ReportAskRequest,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> ReportAskResponse:
+    """Answer a follow-up question strictly grounded in the generated report and verified claims."""
+    project = _get_user_project_or_404(db, project_id, current_user.id)
+    report = db.scalar(
+        select(GeneratedReport)
+        .where(GeneratedReport.project_id == project.id)
+        .order_by(GeneratedReport.version.desc())
+    )
+    if report is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Generated report not found for this project.",
+        )
+
+    claim_rows = db.scalars(
+        select(VerifiedClaim).where(VerifiedClaim.project_id == project.id)
+    ).all()
+    claims_context = "\n".join(
+        f"- [{c.verification_label or c.verification_status}] {c.claim_text} (source: {c.source_url or 'n/a'})"
+        for c in claim_rows[:25]
+    )
+    sections = (
+        dict(report.structured_sections)
+        if isinstance(report.structured_sections, dict)
+        else {}
+    )
+    report_context = "\n\n".join(
+        [
+            f"Executive Summary:\n{report.executive_summary}",
+            *(
+                f"{k}:\n{v}"
+                for k, v in sections.items()
+                if not k.startswith("_") and isinstance(v, str) and v.strip()
+            ),
+        ]
+    )
+
+    system_instruction = (
+        "You are Synaphex's grounded Report Q&A Assistant. "
+        "Answer the user's question strictly using the provided report sections and verified claims. "
+        "If the report does not contain the answer, state that clearly without inventing facts."
+    )
+    prompt = (
+        f"Report Title: {project.title}\n\n"
+        f"Report Content:\n{report_context[:12000]}\n\n"
+        f"Verified Claims:\n{claims_context or 'None'}\n\n"
+        f"User Question: {payload.question}"
+    )
+
+    provider = get_llm_provider()
+    llm_resp = await provider.generate_text(
+        prompt=prompt,
+        system_instruction=system_instruction,
+        temperature=0.1,
+    )
+    record_usage(
+        db=db,
+        user_id=current_user.id,
+        llm_response=llm_resp,
+        operation_type="report_qa",
+        project_id=project.id,
+    )
+
+    citations = [
+        ReportCitationResponse(
+            id=str(item.get("id") or f"src-{idx + 1}"),
+            title=str(item.get("title") or item.get("url") or f"Source {idx + 1}"),
+            url=str(item.get("url") or ""),
+            domain=str(item.get("domain") or ""),
+            source_category=item.get("source_category"),
+            credibility_score=item.get("credibility_score"),
+            provider=item.get("provider"),
+            supporting_passage=item.get("supporting_passage"),
+        )
+        for idx, item in enumerate(report.citations or [])
+        if isinstance(item, dict)
+    ]
+
+    db.add(
+        ResearchConversation(
+            user_id=current_user.id,
+            project_id=project.id,
+            role="user",
+            message=payload.question,
+            source_references=[],
+        )
+    )
+    db.add(
+        ResearchConversation(
+            user_id=current_user.id,
+            project_id=project.id,
+            role="assistant",
+            message=llm_resp.text.strip(),
+            source_references=[c.model_dump() for c in citations[:5]],
+        )
+    )
+    db.commit()
+
+    return ReportAskResponse(
+        project_id=str(project.id),
+        question=payload.question,
+        answer=llm_resp.text.strip(),
+        citations=citations[:5],
+    )
+
+
+@router.get(
     "/{project_id}/report",
     response_model=GeneratedReportResponse,
 )
@@ -313,16 +719,21 @@ def get_project_report(
         )
 
     sections = (
-        report.structured_sections
+        dict(report.structured_sections)
         if isinstance(report.structured_sections, dict)
         else {}
     )
+    quality_eval = sections.pop("_quality_evaluation", None)
     citations = [
         ReportCitationResponse(
             id=str(item.get("id") or f"src-{idx + 1}"),
             title=str(item.get("title") or item.get("url") or f"Source {idx + 1}"),
             url=str(item.get("url") or ""),
             domain=str(item.get("domain") or ""),
+            source_category=item.get("source_category"),
+            credibility_score=item.get("credibility_score"),
+            provider=item.get("provider"),
+            supporting_passage=item.get("supporting_passage"),
         )
         for idx, item in enumerate(report.citations or [])
         if isinstance(item, dict)
@@ -336,6 +747,7 @@ def get_project_report(
         executive_summary=report.executive_summary,
         structured_sections=sections,
         citations=citations,
+        quality_evaluation=quality_eval,
         created_at=report.created_at,
     )
 
@@ -369,20 +781,55 @@ def export_project_report_pdf(
     )
 
 
+@router.get("/{project_id}/report/docx")
+def export_project_report_docx(
+    project_id: uuid.UUID,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> Response:
+    """Render and download the latest generated report as a DOCX document."""
+    project = _get_user_project_or_404(db, project_id, current_user.id)
+    report = db.scalar(
+        select(GeneratedReport)
+        .where(GeneratedReport.project_id == project.id)
+        .order_by(GeneratedReport.version.desc())
+    )
+    if report is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Generated report not found for this project.",
+        )
+
+    docx_bytes = render_report_docx(project.title, report)
+    return Response(
+        content=docx_bytes,
+        media_type="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        headers={
+            "Content-Disposition": f'attachment; filename="synaphex-report-{project_id}.docx"'
+        },
+    )
+
+
 @router.get("/{project_id}/stream")
 async def stream_project_events(
     project_id: uuid.UUID,
     request: Request,
     token: str | None = Query(default=None),
+    last_event_id: int | None = Query(default=None),
     db: Session = Depends(get_db),
 ) -> StreamingResponse:
-    """Stream real-time project, agent, source, and finding updates over SSE."""
+    """Stream real-time project, agent, source, and finding updates over SSE with resume support."""
     user = _resolve_stream_user(request, token, db)
     _get_user_project_or_404(db, project_id, user.id)
+
+    header_last_id = request.headers.get("last-event-id")
+    resume_seq = last_event_id or (int(header_last_id) if header_last_id and header_last_id.isdigit() else 0)
 
     async def event_generator():
         last_signature: str | None = None
         last_emit = 0.0
+        last_source_counts: tuple[int, int, int] = (0, 0, 0)
+        event_seq = resume_seq
 
         try:
             while True:
@@ -410,19 +857,99 @@ async def stream_project_events(
                         .where(ResearchSource.project_id == project.id)
                         .order_by(ResearchSource.retrieved_at.asc())
                     ).all()
+                    eval_rows = session.scalars(
+                        select(SourceEvaluation)
+                        .where(SourceEvaluation.project_id == project.id)
+                        .order_by(SourceEvaluation.evaluated_at.asc())
+                    ).all()
                     finding_rows = session.scalars(
                         select(ResearchFinding)
                         .where(ResearchFinding.project_id == project.id)
                         .order_by(ResearchFinding.created_at.asc())
                     ).all()
+                    claim_rows = session.scalars(
+                        select(VerifiedClaim)
+                        .where(VerifiedClaim.project_id == project.id)
+                        .order_by(VerifiedClaim.created_at.asc())
+                    ).all()
 
                     executions = [_serialize_execution(r) for r in exec_rows]
                     sources = [_serialize_source(r) for r in src_rows]
                     findings = [_serialize_finding(r) for r in finding_rows]
+                    claims = [_serialize_verified_claim(r) for r in claim_rows]
+                    sources_discovered = len(eval_rows) if eval_rows else len(sources)
+                    sources_accepted = (
+                        sum(1 for r in eval_rows if r.status == "accepted")
+                        if eval_rows
+                        else len(sources)
+                    )
+                    sources_rejected = (
+                        sum(1 for r in eval_rows if r.status == "rejected")
+                        if eval_rows
+                        else 0
+                    )
+                    claims_extracted = len(claims)
+                    claims_verified = sum(
+                        1
+                        for c in claims
+                        if c.get("verification_label") in {"verified", "partially_verified"}
+                        or c.get("verification_status") in {"supported", "partially_supported"}
+                    )
                     project_status = project.status
                     error_message = project.error_message
                 finally:
                     session.close()
+
+                current_counts = (
+                    sources_discovered,
+                    sources_accepted,
+                    sources_rejected,
+                )
+                if current_counts != last_source_counts:
+                    prev_disc, prev_acc, prev_rej = last_source_counts
+                    last_source_counts = current_counts
+                    if sources_discovered > prev_disc:
+                        yield (
+                            "data: "
+                            + json.dumps(
+                                {
+                                    "type": "sources_discovered",
+                                    "status": project_status,
+                                    "agent_name": "Specialized Researchers",
+                                    "count": sources_discovered,
+                                    "message": f"Discovered {sources_discovered} candidate sources.",
+                                }
+                            )
+                            + "\n\n"
+                        )
+                    if sources_accepted > prev_acc:
+                        yield (
+                            "data: "
+                            + json.dumps(
+                                {
+                                    "type": "sources_accepted",
+                                    "status": project_status,
+                                    "agent_name": "Specialized Researchers",
+                                    "count": sources_accepted,
+                                    "message": f"Accepted and scored {sources_accepted} credible sources.",
+                                }
+                            )
+                            + "\n\n"
+                        )
+                    if sources_rejected > prev_rej:
+                        yield (
+                            "data: "
+                            + json.dumps(
+                                {
+                                    "type": "sources_rejected",
+                                    "status": project_status,
+                                    "agent_name": "Specialized Researchers",
+                                    "count": sources_rejected,
+                                    "message": f"Rejected {sources_rejected} low-relevance or duplicate sources.",
+                                }
+                            )
+                            + "\n\n"
+                        )
 
                 payload: dict[str, Any] = {
                     "type": "snapshot",
@@ -431,6 +958,13 @@ async def stream_project_events(
                     "executions": executions,
                     "sources": sources,
                     "findings": findings,
+                    "sources_discovered": sources_discovered,
+                    "sources_accepted": sources_accepted,
+                    "sources_rejected": sources_rejected,
+                    "claims_extracted": claims_extracted,
+                    "claims_verified": claims_verified,
+                    "claims": claims,
+                    "iterations": project.review_iteration_count,
                 }
                 signature = json.dumps(payload, sort_keys=True)
                 now = time.monotonic()
@@ -438,13 +972,15 @@ async def stream_project_events(
                 if signature != last_signature:
                     last_signature = signature
                     last_emit = now
-                    yield f"data: {signature}\n\n"
+                    event_seq += 1
+                    yield f"id: {event_seq}\ndata: {signature}\n\n"
                 elif now - last_emit >= 10.0:
                     last_emit = now
+                    event_seq += 1
                     heartbeat = json.dumps(
                         {"type": "heartbeat", "status": project_status}
                     )
-                    yield f"data: {heartbeat}\n\n"
+                    yield f"id: {event_seq}\ndata: {heartbeat}\n\n"
 
                 if project_status in ("completed", "failed"):
                     break

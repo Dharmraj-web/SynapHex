@@ -153,6 +153,12 @@ class ResearchProject(Base):
         cascade="all, delete-orphan",
         passive_deletes=True,
     )
+    source_evaluations: Mapped[list["SourceEvaluation"]] = relationship(
+        "SourceEvaluation",
+        back_populates="project",
+        cascade="all, delete-orphan",
+        passive_deletes=True,
+    )
     findings: Mapped[list["ResearchFinding"]] = relationship(
         "ResearchFinding",
         back_populates="project",
@@ -353,6 +359,7 @@ class ResearchSource(Base):
     )
     url: Mapped[str] = mapped_column(Text, nullable=False)
     normalized_url: Mapped[str] = mapped_column(Text, nullable=False)
+    canonical_url: Mapped[str | None] = mapped_column(Text, nullable=True)
     title: Mapped[str | None] = mapped_column(Text, nullable=True)
     domain: Mapped[str | None] = mapped_column(String(255), nullable=True)
     published_at: Mapped[datetime | None] = mapped_column(
@@ -362,6 +369,17 @@ class ResearchSource(Base):
     snippet: Mapped[str | None] = mapped_column(Text, nullable=True)
     raw_content: Mapped[str | None] = mapped_column(Text, nullable=True)
     source_type: Mapped[str] = mapped_column(SOURCE_TYPE_ENUM, nullable=False)
+    source_category: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    provider: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    author: Mapped[str | None] = mapped_column(Text, nullable=True)
+    publisher: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    relevance_score: Mapped[float | None] = mapped_column(Float, nullable=True)
+    credibility_score: Mapped[float | None] = mapped_column(Float, nullable=True)
+    decision_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+    credibility_breakdown: Mapped[dict[str, Any] | None] = mapped_column(
+        JSONB,
+        nullable=True,
+    )
     retrieved_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
         nullable=False,
@@ -377,6 +395,82 @@ class ResearchSource(Base):
         "ResearchFinding",
         back_populates="source",
         passive_deletes=True,
+    )
+
+
+class SourceEvaluation(Base):
+    """Audit trail of all discovered sources (accepted and rejected) with scores and rationales."""
+
+    __tablename__ = "source_evaluations"
+    __table_args__ = (
+        CheckConstraint(
+            "status IN ('accepted', 'rejected')",
+            name="ck_source_evaluations_status",
+        ),
+        CheckConstraint(
+            "relevance_score >= 0.0 AND relevance_score <= 1.0",
+            name="ck_source_evaluations_relevance_range",
+        ),
+        CheckConstraint(
+            "credibility_score IS NULL OR (credibility_score >= 0.0 AND credibility_score <= 1.0)",
+            name="ck_source_evaluations_credibility_range",
+        ),
+        Index("idx_source_evaluations_project_status", "project_id", "status"),
+        Index("idx_source_evaluations_project_evaluated", "project_id", "evaluated_at"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        primary_key=True,
+        default=uuid.uuid4,
+        server_default=text("gen_random_uuid()"),
+    )
+    project_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("research_projects.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    url: Mapped[str] = mapped_column(Text, nullable=False)
+    canonical_url: Mapped[str] = mapped_column(Text, nullable=False)
+    title: Mapped[str | None] = mapped_column(Text, nullable=True)
+    domain: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    snippet: Mapped[str | None] = mapped_column(Text, nullable=True)
+    source_category: Mapped[str] = mapped_column(
+        String(32),
+        nullable=False,
+        default="web",
+        server_default=text("'web'"),
+    )
+    provider: Mapped[str] = mapped_column(
+        String(64),
+        nullable=False,
+        default="web",
+        server_default=text("'web'"),
+    )
+    published_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True),
+        nullable=True,
+    )
+    author: Mapped[str | None] = mapped_column(Text, nullable=True)
+    publisher: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    status: Mapped[str] = mapped_column(String(16), nullable=False)
+    relevance_score: Mapped[float] = mapped_column(Float, nullable=False)
+    credibility_score: Mapped[float | None] = mapped_column(Float, nullable=True)
+    decision_reason: Mapped[str] = mapped_column(Text, nullable=False)
+    credibility_breakdown: Mapped[dict[str, Any] | None] = mapped_column(
+        JSONB,
+        nullable=True,
+    )
+    evaluated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        default=utc_now,
+        server_default=func.now(),
+    )
+
+    project: Mapped["ResearchProject"] = relationship(
+        "ResearchProject",
+        back_populates="source_evaluations",
     )
 
 
@@ -473,6 +567,13 @@ class VerifiedClaim(Base):
         VERIFICATION_STATUS_ENUM,
         nullable=False,
     )
+    verification_label: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    claim_key: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    entity: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    metric_value: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    timeframe: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    source_url: Mapped[str | None] = mapped_column(Text, nullable=True)
+    supporting_passage: Mapped[str | None] = mapped_column(Text, nullable=True)
     supporting_source_ids: Mapped[list[str]] = mapped_column(
         JSONB,
         nullable=False,

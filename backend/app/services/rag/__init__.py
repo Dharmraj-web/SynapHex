@@ -7,6 +7,7 @@ from app.services.rag.pipeline import (
     answer_document_question,
     ingest_document,
     ingest_document_from_path,
+    retrieve_user_document_sources,
 )
 
 __all__ = [
@@ -16,4 +17,5 @@ __all__ = [
     "ingest_document",
     "ingest_document_from_path",
     "answer_document_question",
+    "retrieve_user_document_sources",
 ]
