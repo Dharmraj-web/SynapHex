@@ -163,17 +163,6 @@ class KnowledgeGraphResponse(BaseModel):
     edges: list[KnowledgeGraphEdge]
 
 
-class ReportAskRequest(BaseModel):
-    question: str = Field(..., min_length=2, max_length=2000)
-
-
-class ReportAskResponse(BaseModel):
-    project_id: str
-    question: str
-    answer: str
-    citations: list[ReportCitationResponse] = Field(default_factory=list)
-
-
 class ComparedReportItem(BaseModel):
     project_id: str
     title: str
@@ -218,3 +207,14 @@ class GeneratedReportResponse(BaseModel):
     citations: list[ReportCitationResponse]
     quality_evaluation: dict[str, Any] | None = None
     created_at: datetime
+
+
+class ReportAskRequest(BaseModel):
+    question: str = Field(..., min_length=2, max_length=2000)
+
+
+class ReportAskResponse(BaseModel):
+    project_id: str
+    question: str
+    answer: str
+    citations: list[ReportCitationResponse] = Field(default_factory=list)
