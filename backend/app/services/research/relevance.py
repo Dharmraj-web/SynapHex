@@ -4,7 +4,9 @@ from difflib import SequenceMatcher
 import re
 from typing import Iterable
 
+from app.services.research.query_utils import extract_core_question
 from app.services.research.schemas import DiscoveredSource, EvaluatedSource
+from app.services.research.url_utils import is_valid_source_url
 
 _STOPWORDS = frozenset(
     {
@@ -224,6 +226,12 @@ def _tokenize(text: str) -> list[str]:
         low = raw.lower().strip("'-")
         if len(low) >= 2 and low not in _STOPWORDS:
             result.append(low)
+        # Split hyphenated compounds (e.g., pre-AI -> pre, ai; open-source -> open, source)
+        if "-" in raw:
+            for sub in raw.split("-"):
+                sub_low = sub.lower().strip("'-")
+                if len(sub_low) >= 2 and sub_low not in _STOPWORDS and sub_low != low:
+                    result.append(sub_low)
         # Split CamelCase compounds like IndiaAI -> India, AI; OpenAI -> Open, AI
         parts = _CAMEL_SPLIT_RE.split(raw)
         if len(parts) > 1:
@@ -277,6 +285,30 @@ class RelevanceEvaluationResult:
     accepted: list[EvaluatedSource]
     rejected: list[EvaluatedSource]
     all_evaluated: list[EvaluatedSource]
+
+
+_CATEGORY_PRIORITY_BONUS: dict[str, float] = {
+    "academic": 0.10,
+    "government": 0.09,
+    "international_org": 0.09,
+    "research": 0.07,
+    "documentation": 0.04,
+    "news": 0.03,
+    "tech_blog": 0.0,
+    "web": -0.02,
+}
+
+_PRIMARY_STUDY_SIGNATURE_RE = re.compile(
+    r"(\b(?:randomized\s+controlled\s+trial|github\s+copilot\s+study|metr\s+study|"
+    r"stackoverflow\s+developer\s+survey|dora\s+report|mckinsey\s+report|"
+    r"gitclear\s+report|arxiv:\d{4}\.\d+)\b|"
+    r"\b\d+(?:\.\d+)?%\s+(?:faster|slower|increase|decrease|reduction|more|less)\b)",
+    re.IGNORECASE,
+)
+
+
+def _is_wikipedia(src: DiscoveredSource) -> bool:
+    return "wikipedia.org" in (src.domain or "").lower() or src.provider == "wikipedia"
 
 
 class SourceRelevanceEngine:
@@ -335,11 +367,17 @@ class SourceRelevanceEngine:
             else:
                 candidates.append((idx, src, score, None, accept_reason))
 
-        # Stage 2: Deduplicate passing candidates (preferring higher relevance & richer text)
+        # Stage 2: Deduplicate passing candidates (preferring higher relevance, authority, & richer text)
         passing = [c for c in candidates if c[3] is None]
+        non_wiki_passing = [c for c in passing if not _is_wikipedia(c[1])]
         passing_sorted = sorted(
             passing,
-            key=lambda c: (c[2], len(c[1].substantive_text), c[1].title),
+            key=lambda c: (
+                0 if _is_wikipedia(c[1]) else 1,
+                c[2] + _CATEGORY_PRIORITY_BONUS.get(c[1].source_category, 0.0),
+                len(c[1].substantive_text),
+                c[1].title,
+            ),
             reverse=True,
         )
 
@@ -348,8 +386,21 @@ class SourceRelevanceEngine:
 
         seen_canonical_urls: dict[str, str] = {}
         accepted_signatures: list[tuple[str, set[str], set[tuple[str, ...]], str]] = []
+        seen_claim_signatures: dict[str, str] = {}
 
         for idx, src, score, _, accept_reason in passing_sorted:
+            # Demote/reject Wikipedia when substantive non-Wikipedia sources already pass (>= 3)
+            if _is_wikipedia(src) and len(non_wiki_passing) >= 3:
+                rejected_by_idx[idx] = EvaluatedSource(
+                    **src.model_dump(),
+                    status="rejected",
+                    relevance_score=round(score, 4),
+                    decision_reason=(
+                        "Rejected low-priority encyclopedia (Wikipedia) because sufficient primary/authoritative sources passed."
+                    ),
+                )
+                continue
+
             canonical = src.canonical_url
             if canonical in seen_canonical_urls:
                 rejected_by_idx[idx] = EvaluatedSource(
@@ -370,14 +421,29 @@ class SourceRelevanceEngine:
                 )
                 continue
 
+            # Detect syndication / shared primary study repetition across lower-tier web/blogs
+            syndication_group = src.syndication_group
+            sig_matches = _PRIMARY_STUDY_SIGNATURE_RE.findall(f"{src.title} {src.substantive_text}")
+            if sig_matches:
+                sig_key = "|".join(sorted({m.lower().strip() for m in sig_matches[:2]}))
+                if sig_key in seen_claim_signatures:
+                    syndication_group = seen_claim_signatures[sig_key]
+                else:
+                    seen_claim_signatures[sig_key] = canonical
+                    syndication_group = canonical
+
             seen_canonical_urls[canonical] = src.url
             title_norm = " ".join(_tokenize(src.title))
             body_tokens = set(_tokenize(f"{src.title} {src.substantive_text}"))
             body_shingles = _shingles(src.substantive_text)
             accepted_signatures.append((title_norm, body_tokens, body_shingles, canonical))
 
+            src_data = src.model_dump()
+            if syndication_group:
+                src_data["syndication_group"] = syndication_group
+
             accepted_by_idx[idx] = EvaluatedSource(
-                **src.model_dump(),
+                **src_data,
                 status="accepted",
                 relevance_score=round(score, 4),
                 decision_reason=accept_reason,
@@ -409,6 +475,8 @@ class SourceRelevanceEngine:
         )
 
     def _check_hard_noise(self, src: DiscoveredSource, query: str) -> str | None:
+        if not is_valid_source_url(src.url, allow_doc=True):
+            return f"Rejected invalid or relative URL ({src.url})."
         query_lower = query.lower()
         wants_dictionary = any(
             kw in query_lower for kw in ("dictionary", "etymology", "definition of", "define ")
@@ -445,8 +513,10 @@ class SourceRelevanceEngine:
         target_query: str,
         primary_query: str,
     ) -> tuple[float, str, str | None]:
-        query_tokens, salient_tokens, query_years = _extract_salient_tokens(target_query)
-        primary_tokens, primary_salient, _ = _extract_salient_tokens(primary_query)
+        clean_primary = extract_core_question(primary_query) or primary_query
+        clean_target = extract_core_question(target_query) or target_query
+        query_tokens, salient_tokens, query_years = _extract_salient_tokens(clean_target)
+        primary_tokens, primary_salient, _ = _extract_salient_tokens(clean_primary)
 
         all_query_tokens = list(dict.fromkeys([*primary_tokens, *query_tokens]))
         all_salient = list(dict.fromkeys([*primary_salient, *salient_tokens]))
@@ -474,7 +544,7 @@ class SourceRelevanceEngine:
         token_recall = min(1.0, weighted_hits / max(1, len(all_query_tokens)))
 
         # Bigram phrase bonus
-        q_seq = _tokenize(primary_query or target_query)
+        q_seq = _tokenize(clean_primary or clean_target)
         bigram_hits = 0
         total_bigrams = max(0, len(q_seq) - 1)
         for i in range(total_bigrams):
@@ -520,7 +590,7 @@ class SourceRelevanceEngine:
         # 3. Recency appropriateness (0.0 - 1.0)
         is_time_sensitive = bool(
             [y for y in query_years if y >= self._reference_date.year - 2]
-        ) or any(cue in primary_query.lower() for cue in _CURRENT_EVENT_CUES)
+        ) or any(cue in clean_primary.lower() for cue in _CURRENT_EVENT_CUES)
 
         recency_score = 0.70
         stale_note = ""

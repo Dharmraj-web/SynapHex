@@ -9,6 +9,7 @@ from app.services.research.schemas import (
     CredibilityDimensionScore,
     CredibleSource,
     EvaluatedSource,
+    credibility_tier_for_score,
 )
 
 _QUANTITATIVE_RE = re.compile(
@@ -77,6 +78,19 @@ _ANALYTICAL_OR_DISPUTED_CUES = frozenset(
 )
 
 
+_METHODOLOGY_CUES_RE = re.compile(
+    r"(\bmethodology\b|\bsample\s+size\b|\bn\s*=\s*\d+|\brandomized\b|\bcontrol\s+group\b|"
+    r"\bregression\b|\bp\s*[<≤]\s*0\.\d+|\bconfidence\s+interval\b|\blimitations\b|\bprotocol\b)",
+    re.IGNORECASE,
+)
+
+_COMMERCIAL_BIAS_CUES_RE = re.compile(
+    r"(\bsponsored\b|\bwhitepaper\b|\bbook\s+a\s+demo\b|\bfree\s+trial\b|"
+    r"\bour\s+platform\b|\bpricing\b|\bcustomer\s+story\b|\bpress\s+release\b)",
+    re.IGNORECASE,
+)
+
+
 def _clamp(val: float) -> float:
     return round(max(0.0, min(1.0, val)), 4)
 
@@ -124,6 +138,8 @@ class SourceCredibilityEngine:
             recency = self._score_recency(src, query)
             evidence = self._score_evidence(src)
             transparency = self._score_transparency(src)
+            methodology_transparency = self._score_methodology_transparency(src)
+            conflict_of_interest = self._score_conflict_of_interest(src)
             independence = self._score_independence(
                 idx=idx,
                 src=src,
@@ -139,27 +155,36 @@ class SourceCredibilityEngine:
                 evidence=evidence,
                 transparency=transparency,
                 independence=independence,
+                methodology_transparency=methodology_transparency,
+                conflict_of_interest=conflict_of_interest,
             )
 
             overall = _clamp(
-                0.24 * authority.score
-                + 0.22 * relevance.score
-                + 0.14 * recency.score
-                + 0.18 * evidence.score
-                + 0.10 * transparency.score
-                + 0.12 * independence.score
+                0.22 * authority.score
+                + 0.18 * relevance.score
+                + 0.12 * recency.score
+                + 0.16 * evidence.score
+                + 0.08 * transparency.score
+                + 0.10 * independence.score
+                + 0.08 * methodology_transparency.score
+                + 0.06 * conflict_of_interest.score
             )
+            score_100 = int(round(overall * 100))
+            tier = credibility_tier_for_score(score_100)
 
             summary = (
-                f"Overall credibility {overall:.2f} ({src.source_category}): "
+                f"Credibility {score_100}/100 ({tier}, {src.source_category}): "
                 f"authority={authority.score:.2f}, relevance={relevance.score:.2f}, "
-                f"evidence={evidence.score:.2f}, independence={independence.score:.2f}."
+                f"evidence={evidence.score:.2f}, independence={independence.score:.2f}, "
+                f"methodology={methodology_transparency.score:.2f}."
             )
 
             credible_sources.append(
                 CredibleSource(
                     **src.model_dump(),
                     credibility_score=overall,
+                    credibility_score_100=score_100,
+                    credibility_tier=tier,
                     credibility=breakdown,
                     credibility_summary=summary,
                 )
@@ -176,6 +201,13 @@ class SourceCredibilityEngine:
         cat = src.source_category
         has_author = bool(src.author)
         has_pub = bool(src.publisher)
+        is_wiki = "wikipedia.org" in (src.domain or "").lower() or src.provider == "wikipedia"
+
+        if is_wiki:
+            return CredibilityDimensionScore(
+                score=0.42,
+                rationale="Crowd-edited encyclopedia (Wikipedia); suitable only for high-level orientation, not primary evidence.",
+            )
 
         if cat == "government":
             if query_context == "analytical":
@@ -369,3 +401,49 @@ class SourceCredibilityEngine:
             rationale = f"Reduced independence: {'; '.join(reasons)}."
 
         return CredibilityDimensionScore(score=_clamp(score), rationale=rationale)
+
+    def _score_methodology_transparency(self, src: EvaluatedSource) -> CredibilityDimensionScore:
+        text = src.substantive_text
+        matches = _METHODOLOGY_CUES_RE.findall(text)
+        if src.source_category == "academic" and matches:
+            return CredibilityDimensionScore(
+                score=0.90,
+                rationale=f"Academic source explicitly describes methodology ({', '.join(dict.fromkeys(m.lower() for m in matches[:3]))}).",
+            )
+        if matches:
+            return CredibilityDimensionScore(
+                score=_clamp(0.62 + min(0.24, 0.08 * len(matches))),
+                rationale=f"Contains explicit methodological indicators ({len(matches)} cue(s)).",
+            )
+        if src.source_category in {"academic", "research", "government"}:
+            return CredibilityDimensionScore(
+                score=0.65,
+                rationale="Institutional or scholarly source; full methodological details may require reading the primary document.",
+            )
+        return CredibilityDimensionScore(
+            score=0.42,
+            rationale="Limited methodological transparency in the retrieved excerpt.",
+        )
+
+    def _score_conflict_of_interest(self, src: EvaluatedSource) -> CredibilityDimensionScore:
+        text = f"{src.title} {src.substantive_text}"
+        bias_hits = _COMMERCIAL_BIAS_CUES_RE.findall(text)
+        if src.source_category in {"academic", "government", "international_org"} and not bias_hits:
+            return CredibilityDimensionScore(
+                score=0.92,
+                rationale="Low apparent commercial conflict of interest (academic/public institution).",
+            )
+        if bias_hits:
+            return CredibilityDimensionScore(
+                score=_clamp(0.55 - min(0.25, 0.08 * len(bias_hits))),
+                rationale=f"Potential vendor or promotional conflict of interest cues detected ({', '.join(dict.fromkeys(b.lower() for b in bias_hits[:2]))}).",
+            )
+        if src.source_category == "tech_blog":
+            return CredibilityDimensionScore(
+                score=0.64,
+                rationale="First-party engineering or vendor blog; may reflect organizational incentives.",
+            )
+        return CredibilityDimensionScore(
+            score=0.78,
+            rationale="No overt promotional conflict-of-interest signals detected.",
+        )

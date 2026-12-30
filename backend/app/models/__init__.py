@@ -1,5 +1,6 @@
 from app.core.database import Base
 from app.models.document import Document, DocumentChunk
+from app.models.notification import Notification
 from app.models.research import (
     AgentExecution,
     GeneratedReport,
@@ -12,12 +13,14 @@ from app.models.research import (
     UsageRecord,
     VerifiedClaim,
 )
-from app.models.user import User, UserProfile
+from app.models.user import User, UserAvatar, UserProfile
 
 __all__ = [
     "Base",
     "User",
     "UserProfile",
+    "UserAvatar",
+    "Notification",
     "ResearchProject",
     "ResearchTask",
     "AgentExecution",

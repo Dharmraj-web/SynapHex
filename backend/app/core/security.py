@@ -1,3 +1,4 @@
+import asyncio
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
@@ -8,9 +9,15 @@ from app.core.config import settings
 
 
 def hash_password(password: str) -> str:
-    """Hash a plain-text password using bcrypt with a random salt."""
-    salt = bcrypt.gensalt()
+    """Hash a plain-text password using configured bcrypt rounds."""
+    rounds = max(4, min(14, int(settings.BCRYPT_ROUNDS)))
+    salt = bcrypt.gensalt(rounds=rounds)
     return bcrypt.hashpw(password.encode("utf-8"), salt).decode("utf-8")
+
+
+async def hash_password_async(password: str) -> str:
+    """Offload CPU-bound bcrypt password hashing to a worker thread."""
+    return await asyncio.to_thread(hash_password, password)
 
 
 def verify_password(plain_password: str, hashed_password: str) -> bool:
@@ -22,6 +29,11 @@ def verify_password(plain_password: str, hashed_password: str) -> bool:
         )
     except ValueError:
         return False
+
+
+async def verify_password_async(plain_password: str, hashed_password: str) -> bool:
+    """Offload CPU-bound bcrypt verification to a worker thread."""
+    return await asyncio.to_thread(verify_password, plain_password, hashed_password)
 
 
 def create_access_token(subject: str) -> str:

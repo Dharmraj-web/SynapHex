@@ -15,7 +15,12 @@ from app.services.research.evidence import (
     DetectedContradiction,
     ExtractedClaim,
     VerifiedClaimRecord,
+    classify_statement_type,
     map_label_to_db_verdict,
+)
+from app.services.research.query_utils import (
+    extract_core_question,
+    sanitize_search_query,
 )
 from app.services.research.relevance import (
     RelevanceEvaluationResult,
@@ -33,7 +38,9 @@ from app.services.research.schemas import (
 from app.services.research.url_utils import (
     deduplicate_results,
     extract_domain,
+    is_valid_source_url,
     normalize_url,
+    resolve_search_url,
 )
 from app.services.research.web_search import SearchResultItem, WebResearchEngine
 
@@ -57,6 +64,9 @@ __all__ = [
     "ExtractedClaim",
     "VerifiedClaimRecord",
     "DetectedContradiction",
+    "classify_statement_type",
+    "extract_core_question",
+    "sanitize_search_query",
     "map_label_to_db_verdict",
     "classify_source_category",
     "is_academic_query",

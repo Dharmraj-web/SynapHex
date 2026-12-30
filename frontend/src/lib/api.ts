@@ -3,6 +3,17 @@ export const API_BASE_URL =
 
 export const TOKEN_STORAGE_KEY = 'synaphex_token'
 
+let unauthorizedHandler: (() => void) | null = null
+
+export function registerUnauthorizedHandler(handler: () => void): () => void {
+  unauthorizedHandler = handler
+  return () => {
+    if (unauthorizedHandler === handler) {
+      unauthorizedHandler = null
+    }
+  }
+}
+
 export class ApiError extends Error {
   status?: number
 
@@ -57,6 +68,14 @@ export async function apiRequest<T>(
   }
 
   if (!response.ok) {
+    if (
+      response.status === 401 &&
+      !normalizedEndpoint.startsWith('/api/v1/auth/login') &&
+      !normalizedEndpoint.startsWith('/api/v1/auth/register')
+    ) {
+      unauthorizedHandler?.()
+    }
+
     const errorDetail =
       payload && typeof payload === 'object'
         ? (payload as { detail?: unknown; message?: unknown; error?: unknown })

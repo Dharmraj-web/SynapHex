@@ -40,10 +40,36 @@ class ProjectResponse(BaseModel):
     status: str
     config: dict[str, Any]
     review_iteration_count: int
+    verified_claims_count: int = 0
     error_message: str | None = None
     created_at: datetime
     updated_at: datetime
     completed_at: datetime | None = None
+
+
+class ProjectStatsResponse(BaseModel):
+    """Aggregate workspace metrics for Dashboard KPI cards."""
+
+    total_projects: int = 0
+    completed_reports: int = 0
+    saved_documents: int = 0
+    verified_claims: int = 0
+
+
+class StreamTicketResponse(BaseModel):
+    """Short-lived single-use SSE connection ticket."""
+
+    ticket: str
+    expires_in_seconds: int = 60
+
+
+class ReportConversationMessageResponse(BaseModel):
+    """Persisted Q&A message tied to a project's report."""
+
+    id: str
+    role: str
+    message: str
+    created_at: datetime
 
 
 class ProjectRunResponse(BaseModel):
@@ -67,6 +93,9 @@ class AgentExecutionResponse(BaseModel):
     errors: list[str] | None = None
     error_message: str | None = None
     duration_ms: int | None = None
+    retry_count: int = 0
+    tokens_used: int = 0
+    contribution_to_report: str | None = None
     started_at: datetime | None = None
     completed_at: datetime | None = None
 
@@ -130,6 +159,7 @@ class VerifiedClaimResponse(BaseModel):
     id: str
     claim_id: str | None = None
     claim_text: str
+    claim_category: str | None = None
     verification_status: str
     verification_label: str | None = None
     entity: str | None = None
@@ -138,6 +168,9 @@ class VerifiedClaimResponse(BaseModel):
     source_url: str | None = None
     supporting_passage: str | None = None
     supporting_source_ids: list[str] = Field(default_factory=list)
+    contradicting_source_ids: list[str] = Field(default_factory=list)
+    evidence_excerpts: list[str] = Field(default_factory=list)
+    fact_checker_explanation: str | None = None
     contradiction_notes: str | None = None
     confidence_score: float
     created_at: datetime | None = None
@@ -191,6 +224,11 @@ class ReportCitationResponse(BaseModel):
     domain: str
     source_category: str | None = None
     credibility_score: float | None = None
+    credibility_score_100: int | None = None
+    credibility_tier: str | None = None
+    published_date: str | None = None
+    author: str | None = None
+    organization: str | None = None
     provider: str | None = None
     supporting_passage: str | None = None
 

@@ -20,4 +20,6 @@ langgraph
 pypdf
 python-docx
 python-multipart
+pillow
 fpdf2
+redis>=5.0.0

@@ -7,6 +7,7 @@ from pydantic import BaseModel, Field
 
 from app.services.research.relevance import _tokenize
 from app.services.research.schemas import parse_published_date
+from app.services.research.url_utils import extract_domain
 
 VerificationLabel = Literal[
     "verified",
@@ -21,13 +22,13 @@ _METRIC_RE = re.compile(
     r"(\$\s?\d+(?:[.,]\d+)?(?:\s*(?:billion|million|trillion|bn|mn|k)\b)?|"
     r"€\s?\d+(?:[.,]\d+)?(?:\s*(?:billion|million|trillion)\b)?|"
     r"₹\s?\d+(?:[.,]\d+)?(?:\s*(?:crore|lakh|billion|million)\b)?|"
-    r"\b\d+(?:[.,]\d+)?\s*(?:%|(?:percent|gw|mw|kwh|gpus?|tb|gb|ms|years?|months?)\b))",
+    r"\b\d+(?:[.,]\d+)?\s*(?:%|(?:percent|gw|mw|kwh|gpus?|tb|gb|ms|years?|months?|hours?|minutes?)\b))",
     re.IGNORECASE,
 )
 _YEAR_RE = re.compile(r"\b(19\d{2}|20[0-3]\d)\b")
 _ENTITY_RE = re.compile(r"\b([A-Z][A-Za-z0-9\-]+(?:\s+[A-Z][A-Za-z0-9\-]+){0,3})\b")
 _NEGATION_RE = re.compile(
-    r"\b(not|no|never|neither|decline|declined|decrease|decreased|fell|drop|dropped|below|failed|delayed|unlikely|cannot)\b",
+    r"\b(not|no|never|neither|decline|declined|decrease|decreased|fell|drop|dropped|below|failed|delayed|unlikely|cannot|slower|worse|harm|increase\s+bugs|rework)\b",
     re.IGNORECASE,
 )
 
@@ -37,6 +38,7 @@ class ExtractedClaim(BaseModel):
 
     claim_id: str = Field(default_factory=lambda: str(uuid.uuid4()))
     claim_text: str
+    claim_category: str = "general"
     entity: str = ""
     metric_value: str = ""
     timeframe: str = ""
@@ -46,21 +48,65 @@ class ExtractedClaim(BaseModel):
 
 
 class VerifiedClaimRecord(BaseModel):
-    """Cross-source verified claim linked to supporting/conflicting source IDs."""
+    """Cross-source verified claim linked to supporting/contradicting source IDs."""
 
     claim_id: str
     claim_text: str
+    claim_category: str = "general"
+    statement_type: Literal["fact", "interpretation", "hypothesis"] = "fact"
     entity: str = ""
     metric_value: str = ""
     timeframe: str = ""
     source_url: str = ""
     supporting_url: str | None = None
     supporting_passage: str = ""
+    evidence_excerpts: list[str] = Field(default_factory=list)
     verification_label: VerificationLabel
     verdict: str
     confidence_score: float = Field(ge=0.0, le=1.0)
     supporting_source_ids: list[str] = Field(default_factory=list)
+    contradicting_source_ids: list[str] = Field(default_factory=list)
+    independent_source_count: int = 0
     notes: str = ""
+    fact_checker_explanation: str = ""
+
+
+def classify_statement_type(claim_text: str) -> Literal["fact", "interpretation", "hypothesis"]:
+    """Classify a claim as empirical fact, analytical interpretation, or forward-looking hypothesis."""
+    low = claim_text.lower()
+    if any(
+        cue in low
+        for cue in (
+            "will likely",
+            "expected to",
+            "projected",
+            "forecast",
+            "by 2030",
+            "unlikely to",
+            "hypothesize",
+            "hypothesis",
+            "predict",
+            "could eventually",
+        )
+    ):
+        return "hypothesis"
+    if any(
+        cue in low
+        for cue in (
+            "suggests",
+            "indicates",
+            "depends on",
+            "may ",
+            "might ",
+            "appears to",
+            "tends to",
+            "reflects",
+            "implies",
+            "correlates",
+        )
+    ) and not _METRIC_RE.search(claim_text):
+        return "interpretation"
+    return "fact"
 
 
 class DetectedContradiction(BaseModel):
@@ -87,6 +133,21 @@ def _extract_entity(sentence: str) -> str:
         if m.group(1).strip().lower() not in {"the", "in", "on", "at", "for", "according", "however"}
     ]
     return matches[0] if matches else ""
+
+
+def _infer_claim_category(sentence: str, source_category: str = "") -> str:
+    low = sentence.lower()
+    if _METRIC_RE.search(sentence):
+        return "quantitative"
+    if any(k in low for k in ("policy", "law", "regulation", "government", "compliance")):
+        return "policy"
+    if any(k in low for k in ("risk", "security", "bug", "error", "limitation", "overhead", "debt")):
+        return "risk_limitation"
+    if any(k in low for k in ("adopt", "market", "cost", "revenue", "economic", "employment")):
+        return "economic_adoption"
+    if source_category == "academic":
+        return "empirical_research"
+    return "general"
 
 
 def _parse_numeric_value(metric_str: str) -> float | None:
@@ -119,10 +180,23 @@ def _metric_unit(metric_str: str) -> str:
         return "eur"
     if low.startswith("₹"):
         return "inr"
-    for unit in ("gw", "mw", "kwh", "gpu", "tb", "gb", "ms", "year", "month"):
+    for unit in ("gw", "mw", "kwh", "gpu", "tb", "gb", "ms", "year", "month", "hour", "minute"):
         if unit in low:
             return unit
     return "number"
+
+
+def _source_origin_key(src: dict[str, Any], url: str) -> str:
+    """Identify independent origin so syndicated copies do not count as multiple confirmations."""
+    synd_group = str(src.get("syndication_group") or "").strip()
+    if synd_group:
+        return f"synd:{synd_group}"
+    category = str(src.get("source_category") or "web")
+    if category == "academic":
+        # Distinct academic papers on arxiv/doi/semanticscholar are independent studies
+        return f"academic:{url}"
+    domain = str(src.get("domain") or extract_domain(url) or url).lower()
+    return f"domain:{domain}"
 
 
 class ClaimExtractionEngine:
@@ -141,6 +215,7 @@ class ClaimExtractionEngine:
             if not url:
                 continue
             source_id = str(src.get("id") or f"src-{idx + 1}")
+            source_cat = str(src.get("source_category") or "web")
             raw_text = _strip_sandbox_tags(
                 str(src.get("raw_content") or src.get("content") or src.get("snippet") or "")
             )
@@ -158,7 +233,6 @@ class ClaimExtractionEngine:
                 metric_match = _METRIC_RE.search(sent)
                 year_match = _YEAR_RE.search(sent)
                 entity = _extract_entity(sent)
-                # Prefer sentences with concrete factual markers (metrics, years, entities)
                 if not (metric_match or year_match or entity):
                     continue
 
@@ -170,6 +244,7 @@ class ClaimExtractionEngine:
                 claims.append(
                     ExtractedClaim(
                         claim_text=sent[:400],
+                        claim_category=_infer_claim_category(sent, source_cat),
                         entity=entity,
                         metric_value=metric_match.group(1).strip() if metric_match else "",
                         timeframe=year_match.group(1) if year_match else "",
@@ -184,7 +259,7 @@ class ClaimExtractionEngine:
 
 
 def map_label_to_db_verdict(label: str) -> str:
-    """Map Phase 3 granular verification labels to the PostgreSQL verification_status_enum."""
+    """Map granular verification labels to the PostgreSQL verification_status_enum."""
     norm = label.strip().lower()
     if norm in {"verified", "supported"}:
         return "supported"
@@ -196,7 +271,7 @@ def map_label_to_db_verdict(label: str) -> str:
 
 
 class CrossSourceVerifier:
-    """Cross-checks atomic claims against all accepted sources and flags outdated/conflicting ones."""
+    """Cross-checks atomic claims against accepted sources with independent-origin enforcement."""
 
     def __init__(self, reference_date: datetime | None = None) -> None:
         self._reference_date = reference_date or datetime.now(timezone.utc)
@@ -210,7 +285,7 @@ class CrossSourceVerifier:
         if not claims:
             return []
 
-        source_records: list[tuple[str, str, set[str], datetime | None, float, str]] = []
+        source_records: list[tuple[str, str, set[str], datetime | None, float, str, str]] = []
         for idx, src in enumerate(sources):
             url = str(src.get("url") or "").strip()
             if not url:
@@ -222,7 +297,8 @@ class CrossSourceVerifier:
             tokens = set(_tokenize(text))
             pub_dt = parse_published_date(src.get("published_at") or src.get("published_date"))
             cred = float(src.get("credibility_score") or 0.65)
-            source_records.append((sid, url, tokens, pub_dt, cred, text))
+            origin_key = _source_origin_key(src, url)
+            source_records.append((sid, url, tokens, pub_dt, cred, text, origin_key))
 
         is_current_query = bool(_YEAR_RE.search(query)) and any(
             int(y) >= self._reference_date.year - 2 for y in _YEAR_RE.findall(query)
@@ -236,47 +312,72 @@ class CrossSourceVerifier:
 
             supporting_ids: list[str] = []
             supporting_urls: list[str] = []
+            contradicting_ids: list[str] = []
+            evidence_excerpts: list[str] = []
+            independent_origins: set[str] = set()
             conflicting_notes: list[str] = []
             best_source_dt: datetime | None = None
             cred_scores: list[float] = []
 
-            for sid, url, s_tokens, pub_dt, cred, s_text in source_records:
+            for sid, url, s_tokens, pub_dt, cred, s_text, origin_key in source_records:
                 if not c_tokens or not s_tokens:
                     continue
                 overlap = len(c_tokens & s_tokens) / max(1, len(c_tokens))
-                same_origin = url == claim.source_url
-                if same_origin or overlap >= 0.45:
-                    if sid not in supporting_ids:
-                        supporting_ids.append(sid)
-                        supporting_urls.append(url)
-                        cred_scores.append(cred)
-                    if pub_dt is not None and (best_source_dt is None or pub_dt > best_source_dt):
-                        best_source_dt = pub_dt
+                same_origin_url = bool(claim.source_url) and url == claim.source_url
 
-                    # Check for metric/polarity contradiction in overlapping sources
-                    if not same_origin and overlap >= 0.40:
-                        c_unit = _metric_unit(claim.metric_value) if claim.metric_value else ""
-                        s_metrics = _METRIC_RE.findall(s_text)
-                        for sm in s_metrics:
-                            s_num = _parse_numeric_value(sm)
-                            s_unit = _metric_unit(sm)
-                            if (
-                                c_num is not None
-                                and s_num is not None
-                                and c_unit == s_unit
-                                and c_num > 0
-                                and abs(s_num - c_num) / max(c_num, s_num) >= 0.35
-                            ):
-                                conflicting_notes.append(
-                                    f"Divergent metric '{sm}' reported at {url} vs '{claim.metric_value}'."
-                                )
-                                break
-                        if c_neg != bool(_NEGATION_RE.search(s_text)) and overlap >= 0.60:
+                if not (same_origin_url or overlap >= 0.42):
+                    continue
+
+                # Check for metric/polarity contradiction before counting as purely supporting
+                has_conflict = False
+                if not same_origin_url and overlap >= 0.38:
+                    c_unit = _metric_unit(claim.metric_value) if claim.metric_value else ""
+                    s_metrics = _METRIC_RE.findall(s_text)
+                    for sm in s_metrics:
+                        s_num = _parse_numeric_value(sm)
+                        s_unit = _metric_unit(sm)
+                        if (
+                            c_num is not None
+                            and s_num is not None
+                            and c_unit == s_unit
+                            and max(c_num, s_num) > 0
+                            and abs(s_num - c_num) / max(c_num, s_num) >= 0.35
+                        ):
+                            has_conflict = True
                             conflicting_notes.append(
-                                f"Polarity disagreement detected in {url}."
+                                f"Divergent metric '{sm}' reported at {url} vs '{claim.metric_value}'."
                             )
+                            break
+                    if not has_conflict and c_neg != bool(_NEGATION_RE.search(s_text)) and overlap >= 0.55:
+                        has_conflict = True
+                        conflicting_notes.append(
+                            f"Polarity disagreement detected in {url}."
+                        )
 
-            # Determine status
+                if has_conflict:
+                    if sid not in contradicting_ids:
+                        contradicting_ids.append(sid)
+                    excerpt = s_text[:280].strip()
+                    if excerpt and excerpt not in evidence_excerpts:
+                        evidence_excerpts.append(f"[Contradicting {url}] {excerpt}")
+                    continue
+
+                if sid not in supporting_ids:
+                    supporting_ids.append(sid)
+                    supporting_urls.append(url)
+                    independent_origins.add(origin_key)
+                    cred_scores.append(cred)
+                    if claim.supporting_passage and same_origin_url:
+                        if claim.supporting_passage[:280] not in evidence_excerpts:
+                            evidence_excerpts.append(claim.supporting_passage[:280])
+                    else:
+                        excerpt = s_text[:280].strip()
+                        if excerpt and excerpt not in evidence_excerpts:
+                            evidence_excerpts.append(excerpt)
+
+                if pub_dt is not None and (best_source_dt is None or pub_dt > best_source_dt):
+                    best_source_dt = pub_dt
+
             claim_year = int(claim.timeframe) if claim.timeframe.isdigit() else None
             is_outdated = bool(
                 is_current_query
@@ -289,43 +390,62 @@ class CrossSourceVerifier:
                 )
             )
 
+            indep_count = len(independent_origins)
             avg_cred = sum(cred_scores) / len(cred_scores) if cred_scores else 0.5
             if conflicting_notes:
                 label: VerificationLabel = "conflicting"
-                confidence = round(max(0.35, min(0.75, avg_cred * 0.7)), 4)
+                confidence = round(max(0.30, min(0.72, avg_cred * 0.68)), 4)
                 notes = "; ".join(conflicting_notes[:2])
             elif is_outdated:
                 label = "outdated"
                 confidence = round(max(0.25, min(0.60, avg_cred * 0.6)), 4)
-                notes = f"Claim references outdated timeframe ({claim.timeframe or best_source_dt.year})."
-            elif len(supporting_ids) >= 2:
+                yr = claim.timeframe or (best_source_dt.year if best_source_dt else "unknown")
+                notes = f"Claim references outdated timeframe ({yr})."
+            elif indep_count >= 2:
                 label = "verified"
-                confidence = round(min(0.98, 0.55 + 0.35 * avg_cred + 0.05 * min(3, len(supporting_ids))), 4)
-                notes = f"Corroborated across {len(supporting_ids)} independent sources."
-            elif len(supporting_ids) == 1:
+                confidence = round(
+                    min(0.98, 0.55 + 0.35 * avg_cred + 0.05 * min(3, indep_count)),
+                    4,
+                )
+                notes = f"Corroborated across {indep_count} independent source origins ({len(supporting_ids)} source(s))."
+            elif len(supporting_ids) >= 1:
                 label = "partially_verified"
-                confidence = round(min(0.82, 0.40 + 0.40 * avg_cred), 4)
-                notes = "Supported by a single retrieved source; additional corroboration recommended."
+                confidence = round(min(0.80, 0.40 + 0.38 * avg_cred), 4)
+                notes = (
+                    "Supported by only 1 independent source origin"
+                    + (
+                        f" ({len(supporting_ids)} total sources share origin/syndication)"
+                        if len(supporting_ids) > 1
+                        else ""
+                    )
+                    + "; additional independent corroboration recommended."
+                )
             else:
                 label = "unsupported"
-                confidence = 0.20
+                confidence = 0.15
                 notes = "No matching passage found in accepted sources."
 
             verified_records.append(
                 VerifiedClaimRecord(
                     claim_id=claim.claim_id,
                     claim_text=claim.claim_text,
+                    claim_category=claim.claim_category,
+                    statement_type=classify_statement_type(claim.claim_text),
                     entity=claim.entity,
                     metric_value=claim.metric_value,
                     timeframe=claim.timeframe,
                     source_url=claim.source_url,
                     supporting_url=supporting_urls[0] if supporting_urls else claim.source_url,
                     supporting_passage=claim.supporting_passage,
+                    evidence_excerpts=evidence_excerpts[:4],
                     verification_label=label,
                     verdict=map_label_to_db_verdict(label),
                     confidence_score=confidence,
                     supporting_source_ids=supporting_ids,
+                    contradicting_source_ids=contradicting_ids,
+                    independent_source_count=indep_count,
                     notes=notes,
+                    fact_checker_explanation=notes,
                 )
             )
 

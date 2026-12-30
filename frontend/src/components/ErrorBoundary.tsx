@@ -35,13 +35,13 @@ export class ErrorBoundary extends Component<
       return (
         <div className="mx-auto my-12 max-w-lg px-4">
           <div className="clay-card p-8 text-center">
-            <div className="mx-auto mb-4 flex h-12 w-12 items-center justify-center rounded-2xl bg-[#FA5252]/12 text-[#FA5252]">
-              <AlertCircle className="h-6 w-6" />
+            <div className="mx-auto mb-4 flex h-14 w-14 items-center justify-center rounded-full bg-[#FF2A85]/15 text-[#D91468] shadow-[inset_3px_3px_6px_rgba(255,255,255,0.85)]">
+              <AlertCircle className="h-7 w-7" />
             </div>
-            <h1 className="text-xl font-bold text-[#1A202C]">
+            <h1 className="text-xl font-extrabold text-[#111827]">
               Something went wrong
             </h1>
-            <p className="mt-2 text-xs leading-relaxed text-[#4A5568]">
+            <p className="mt-2 text-xs leading-relaxed text-[#4B5563]">
               {this.state.message}
             </p>
             <button

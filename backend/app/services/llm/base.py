@@ -1,4 +1,5 @@
 from abc import ABC, abstractmethod
+import asyncio
 from dataclasses import dataclass
 from typing import Any
 
@@ -43,6 +44,18 @@ class BaseLLMProvider(ABC):
     @abstractmethod
     async def embed_text(self, text: str) -> list[float]:
         """Generate a 768-dimensional embedding vector for the input text."""
+
+    async def embed_texts(self, texts: list[str]) -> list[list[float]]:
+        """Generate 768-dimensional embeddings for a batch of texts."""
+        if not texts:
+            return []
+        semaphore = asyncio.Semaphore(4)
+
+        async def _embed_one(item: str) -> list[float]:
+            async with semaphore:
+                return await self.embed_text(item)
+
+        return list(await asyncio.gather(*(_embed_one(t) for t in texts)))
 
 
 LLMProvider = BaseLLMProvider

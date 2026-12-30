@@ -1,14 +1,22 @@
+import uuid
+
 from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, joinedload
 
 from app.api.deps import get_current_user
+from app.api.v1.profile import (
+    _resolve_full_name,
+    _resolve_organization,
+    _resolve_role_title,
+    build_avatar_url,
+)
 from app.core.database import get_db
 from app.core.security import (
     create_access_token,
-    hash_password,
-    verify_password,
+    hash_password_async,
+    verify_password_async,
 )
 from app.models.user import User, UserProfile
 from app.schemas.auth import (
@@ -22,11 +30,18 @@ router = APIRouter()
 
 
 def _to_user_response(user: User) -> UserResponse:
-    full_name = user.profile.full_name if user.profile else None
     return UserResponse(
         id=str(user.id),
         email=user.email,
-        full_name=full_name,
+        full_name=_resolve_full_name(user),
+        avatar_url=build_avatar_url(user),
+        role_title=_resolve_role_title(user),
+        organization=_resolve_organization(user),
+        location=getattr(user, "location", None),
+        bio=getattr(user, "bio", None),
+        website_url=getattr(user, "website_url", None),
+        avatar_updated_at=getattr(user, "avatar_updated_at", None),
+        created_at=getattr(user, "created_at", None),
     )
 
 
@@ -35,23 +50,20 @@ def _to_user_response(user: User) -> UserResponse:
     response_model=AuthResponse,
     status_code=status.HTTP_201_CREATED,
 )
-def register_user(
+async def register_user(
     payload: RegisterRequest,
     db: Session = Depends(get_db),
 ) -> AuthResponse:
-    """Register a new user account and profile, returning a JWT access token."""
+    """Register a new user account and profile in a single DB commit with thread-offloaded bcrypt."""
     normalized_email = payload.email.strip().lower()
+    password_hash = await hash_password_async(payload.password)
 
-    existing = db.scalar(select(User).where(User.email == normalized_email))
-    if existing is not None:
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail="An account with this email already exists.",
-        )
-
+    user_id = uuid.uuid4()
     user = User(
+        id=user_id,
         email=normalized_email,
-        password_hash=hash_password(payload.password),
+        password_hash=password_hash,
+        full_name=payload.full_name,
         is_active=True,
     )
     profile = UserProfile(
@@ -70,25 +82,20 @@ def register_user(
             detail="An account with this email already exists.",
         ) from exc
 
-    db.refresh(user)
-    token = create_access_token(str(user.id))
+    token = create_access_token(str(user_id))
     return AuthResponse(
         access_token=token,
         token_type="bearer",
-        user=UserResponse(
-            id=str(user.id),
-            email=user.email,
-            full_name=profile.full_name,
-        ),
+        user=_to_user_response(user),
     )
 
 
 @router.post("/login", response_model=AuthResponse)
-def login_user(
+async def login_user(
     payload: LoginRequest,
     db: Session = Depends(get_db),
 ) -> AuthResponse:
-    """Authenticate user credentials and return a JWT access token."""
+    """Authenticate user credentials via thread-offloaded bcrypt and return JWT + profile."""
     normalized_email = payload.email.strip().lower()
     user = db.scalar(
         select(User)
@@ -96,11 +103,13 @@ def login_user(
         .where(User.email == normalized_email)
     )
 
-    if (
-        user is None
-        or not user.is_active
-        or not verify_password(payload.password, user.password_hash)
-    ):
+    password_ok = (
+        await verify_password_async(payload.password, user.password_hash)
+        if user is not None and user.is_active
+        else False
+    )
+
+    if user is None or not user.is_active or not password_ok:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid email or password",

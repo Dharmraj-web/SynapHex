@@ -19,7 +19,9 @@ import {
   XCircle,
 } from 'lucide-react'
 import { AgentMonitor } from '../components/AgentMonitor'
-import { API_BASE_URL, TOKEN_STORAGE_KEY, apiRequest } from '../lib/api'
+import { ClayProgressStrip, ClayToggle } from '../components/ClayPrimitives'
+import { triggerNotificationRefresh } from '../lib/notifications'
+import { API_BASE_URL, apiRequest } from '../lib/api'
 import type {
   AgentExecution,
   ResearchFinding,
@@ -46,6 +48,16 @@ interface ProjectPayloadResponse {
   title?: string
   query?: string
   status: ResearchStatus
+  created_at?: string
+  completed_at?: string | null
+  config?: {
+    mode?: ResearchMode
+    max_review_loops?: 1 | 2 | 3
+    max_execution_seconds?: number
+    language?: 'en' | 'hi'
+    include_rag?: boolean
+    source_preferences?: string[]
+  }
   error_message?: string | null
   executions?: AgentExecution[]
   sources?: ResearchSource[]
@@ -63,7 +75,7 @@ const SOURCE_CATEGORY_OPTIONS = [
 
 export function WorkspacePage() {
   const location = useLocation()
-  const [searchParams] = useSearchParams()
+  const [searchParams, setSearchParams] = useSearchParams()
   const locationState = (location.state as { initialQuery?: string } | null) ?? null
   const urlProjectId = searchParams.get('projectId')
 
@@ -71,7 +83,7 @@ export function WorkspacePage() {
     () => locationState?.initialQuery?.trim() || '',
   )
   const [mode, setMode] = useState<ResearchMode>('standard')
-  const [maxReviewLoops, setMaxReviewLoops] = useState<1 | 2 | 3>(1)
+  const [maxReviewLoops, setMaxReviewLoops] = useState<1 | 2 | 3>(2)
   const [maxExecutionSeconds, setMaxExecutionSeconds] = useState<number>(180)
   const [language, setLanguage] = useState<'en' | 'hi'>('en')
   const [includeRag, setIncludeRag] = useState<boolean>(true)
@@ -101,7 +113,13 @@ export function WorkspacePage() {
     sourcesRejected: 0,
     claimsExtracted: 0,
     claimsVerified: 0,
+    claimsRejected: 0,
     iterations: 0,
+    qualityScore: null as number | null,
+    qualityGate: null as string | null,
+    activeAgent: null as string | null,
+    activeTask: null as string | null,
+    progressPercent: null as number | null,
   })
   const [elapsedSeconds, setElapsedSeconds] = useState<number>(0)
   const runStartedAtRef = useRef<number | null>(null)
@@ -150,6 +168,11 @@ export function WorkspacePage() {
             (c.verification_label || c.verification_status).toLowerCase(),
           ),
         ).length,
+        claimsRejected: claimList.filter((c) =>
+          ['unsupported', 'unverified', 'conflicting', 'contradicted', 'outdated'].includes(
+            (c.verification_label || c.verification_status).toLowerCase(),
+          ),
+        ).length,
       }))
     }
   }, [])
@@ -173,19 +196,23 @@ export function WorkspacePage() {
   }, [projectStatus])
 
   const connectToProjectStream = useCallback(
-    (projectId: string) => {
+    async (projectId: string) => {
       closeStream()
 
-      const token = localStorage.getItem(TOKEN_STORAGE_KEY) || ''
-      const streamUrl = `${API_BASE_URL}/api/v1/projects/${encodeURIComponent(projectId)}/stream?token=${encodeURIComponent(token)}`
-      const eventSource = new EventSource(streamUrl)
-      streamRef.current = eventSource
+      try {
+        const { ticket } = await apiRequest<{ ticket: string }>(
+          `/api/v1/projects/${encodeURIComponent(projectId)}/stream-ticket`,
+          { method: 'POST' },
+        )
+        const streamUrl = `${API_BASE_URL}/api/v1/projects/${encodeURIComponent(projectId)}/stream?ticket=${encodeURIComponent(ticket)}`
+        const eventSource = new EventSource(streamUrl)
+        streamRef.current = eventSource
 
-      eventSource.onopen = () => {
-        setIsStreamConnected(true)
-      }
+        eventSource.onopen = () => {
+          setIsStreamConnected(true)
+        }
 
-      eventSource.onmessage = (event) => {
+        eventSource.onmessage = (event) => {
         try {
           const parsed = JSON.parse(event.data) as {
             type?: string
@@ -203,6 +230,12 @@ export function WorkspacePage() {
             sources_rejected?: number
             claims_extracted?: number
             claims_verified?: number
+            claims_rejected?: number
+            active_agent?: string | null
+            active_task?: string | null
+            quality_gate?: string | null
+            quality_score?: number | null
+            progress_percent?: number | null
             iterations?: number
             count?: number
             message?: string
@@ -236,7 +269,13 @@ export function WorkspacePage() {
               sourcesRejected: parsed.sources_rejected ?? prev.sourcesRejected,
               claimsExtracted: parsed.claims_extracted ?? prev.claimsExtracted,
               claimsVerified: parsed.claims_verified ?? prev.claimsVerified,
+              claimsRejected: parsed.claims_rejected ?? prev.claimsRejected,
               iterations: parsed.iterations ?? prev.iterations,
+              qualityScore: parsed.quality_score ?? prev.qualityScore,
+              qualityGate: parsed.quality_gate ?? prev.qualityGate,
+              activeAgent: parsed.active_agent ?? prev.activeAgent,
+              activeTask: parsed.active_task ?? prev.activeTask,
+              progressPercent: parsed.progress_percent ?? prev.progressPercent,
             }))
           }
 
@@ -316,6 +355,7 @@ export function WorkspacePage() {
             parsed.status === 'cancelled'
           ) {
             void fetchSourceEvaluationsAndClaims(projectId)
+            triggerNotificationRefresh()
             closeStream()
           }
         } catch {
@@ -323,11 +363,10 @@ export function WorkspacePage() {
         }
       }
 
-      eventSource.onerror = () => {
-        closeStream()
-      }
-
-      return () => {
+        eventSource.onerror = () => {
+          closeStream()
+        }
+      } catch {
         closeStream()
       }
     },
@@ -364,9 +403,33 @@ export function WorkspacePage() {
         setProjectStatus(project.status)
         if (project.error_message) setError(project.error_message)
         if (project.query) setQuery(project.query)
+        if (project.config) {
+          if (project.config.mode) setMode(project.config.mode)
+          if (project.config.max_review_loops) setMaxReviewLoops(project.config.max_review_loops)
+          if (project.config.max_execution_seconds) setMaxExecutionSeconds(project.config.max_execution_seconds)
+          if (project.config.language) setLanguage(project.config.language)
+          if (typeof project.config.include_rag === 'boolean') setIncludeRag(project.config.include_rag)
+          if (Array.isArray(project.config.source_preferences)) {
+            setSourcePreferences(project.config.source_preferences)
+          }
+        }
         setExecutions(execList)
         setSources(sourceList)
         if (project.findings) setFindings(project.findings)
+
+        const startIso = execList[0]?.started_at || project.created_at
+        if (startIso) {
+          const startMs = new Date(startIso).getTime()
+          if (!Number.isNaN(startMs)) {
+            runStartedAtRef.current = startMs
+            const endMs = project.completed_at
+              ? new Date(project.completed_at).getTime()
+              : Date.now()
+            if (!Number.isNaN(endMs) && endMs >= startMs) {
+              setElapsedSeconds(Math.floor((endMs - startMs) / 1000))
+            }
+          }
+        }
 
         await fetchSourceEvaluationsAndClaims(project.id)
 
@@ -375,7 +438,7 @@ export function WorkspacePage() {
           project.status !== 'failed' &&
           project.status !== 'cancelled'
         ) {
-          connectToProjectStream(project.id)
+          void connectToProjectStream(project.id)
         }
       } catch (err) {
         if (!active) return
@@ -400,10 +463,10 @@ export function WorkspacePage() {
       setMaxReviewLoops(1)
       setMaxExecutionSeconds(90)
     } else if (selected === 'standard') {
-      setMaxReviewLoops(1)
+      setMaxReviewLoops(2)
       setMaxExecutionSeconds(180)
     } else {
-      setMaxReviewLoops(2)
+      setMaxReviewLoops(3)
       setMaxExecutionSeconds(300)
     }
   }
@@ -450,6 +513,7 @@ export function WorkspacePage() {
       runStartedAtRef.current = Date.now()
       setElapsedSeconds(0)
       setActiveProjectId(created.id)
+      setSearchParams({ projectId: created.id }, { replace: true })
       setProjectStatus(created.status)
       setExecutions([])
       setSources([])
@@ -462,7 +526,13 @@ export function WorkspacePage() {
         sourcesRejected: 0,
         claimsExtracted: 0,
         claimsVerified: 0,
+        claimsRejected: 0,
         iterations: 0,
+        qualityScore: null,
+        qualityGate: null,
+        activeAgent: 'Research Planner',
+        activeTask: 'Decomposing query into validated research tracks',
+        progressPercent: 0,
       })
       setActivityLog([
         {
@@ -478,7 +548,7 @@ export function WorkspacePage() {
         { method: 'POST' },
       )
 
-      connectToProjectStream(created.id)
+      void connectToProjectStream(created.id)
     } catch (err) {
       setError(
         err instanceof Error
@@ -499,6 +569,7 @@ export function WorkspacePage() {
         { method: 'POST' },
       )
       setProjectStatus('cancelled')
+      triggerNotificationRefresh()
       closeStream()
     } catch (err) {
       setError(
@@ -540,19 +611,31 @@ export function WorkspacePage() {
     projectStatus !== null &&
     !['completed', 'failed', 'cancelled', 'pending'].includes(projectStatus)
 
+  const stageProgressPercent = useMemo(() => {
+    if (projectStatus === 'completed') return 100
+    if (liveCounters.progressPercent !== null) return liveCounters.progressPercent
+    if (executions.length === 0) return 0
+    const completedNames = new Set(
+      executions
+        .filter((e) => e.status === 'completed' || e.status === 'degraded')
+        .map((e) => e.agent_name.toLowerCase()),
+    )
+    return Math.min(95, Math.round((completedNames.size / 8) * 100))
+  }, [projectStatus, liveCounters.progressPercent, executions])
+
   return (
-    <div className="space-y-8">
+    <div className="space-y-6">
       {/* Header */}
       <div className="flex flex-col items-start justify-between gap-4 sm:flex-row sm:items-center">
         <div>
-          <p className="font-mono text-xs font-semibold uppercase tracking-wider text-[#3B5BDB]">
+          <span className="clay-pill bg-white font-mono text-[11px] uppercase tracking-wider text-[#5B21B6]">
             Workspace
-          </p>
-          <h1 className="mt-1 text-2xl font-bold tracking-tight text-[#1A202C] sm:text-3xl">
+          </span>
+          <h1 className="mt-2.5 text-2xl font-extrabold tracking-tight text-[#111827] sm:text-3xl">
             Research Workspace
           </h1>
-          <p className="mt-1 text-sm text-[#4A5568]">
-            Configure multi-agent investigation modes, guardrails, and inspect live source & claim verification.
+          <p className="mt-1 text-sm text-[#4B5563]">
+            Configure multi-agent investigation modes, guardrails, and inspect live source &amp; claim verification.
           </p>
         </div>
 
@@ -562,7 +645,7 @@ export function WorkspacePage() {
               type="button"
               onClick={() => void handleCancelRun()}
               disabled={isCancelling}
-              className="clay-button-secondary !border-[#FA5252]/30 !text-[#B91C1C]"
+              className="clay-magenta clay-interactive inline-flex items-center gap-2 whitespace-nowrap !rounded-full px-5 py-2.5 text-sm font-bold text-white cursor-pointer disabled:opacity-65"
             >
               <StopCircle className="h-4 w-4" />
               {isCancelling ? 'Cancelling...' : 'Cancel Run'}
@@ -582,18 +665,18 @@ export function WorkspacePage() {
 
       {/* Prominent Completion Banner */}
       {activeProjectId && projectStatus === 'completed' && (
-        <div className="glass-panel flex flex-col items-start justify-between gap-4 border border-[#0CA678]/30 bg-[#0CA678]/[0.06] p-5 sm:flex-row sm:items-center">
+        <div className="clay-hero flex flex-col items-start justify-between gap-4 p-6 sm:flex-row sm:items-center">
           <div>
-            <p className="font-mono text-xs font-semibold uppercase tracking-wider text-[#0CA678]">
+            <span className="clay-pill bg-white/20 font-mono text-[11px] uppercase tracking-wider text-white">
               Investigation Complete
-            </p>
-            <p className="mt-1 text-sm font-medium text-[#1A202C]">
+            </span>
+            <p className="mt-2 text-sm font-bold text-white">
               All agents finished, validated citations, and generated your scored research report.
             </p>
           </div>
           <Link
             to={`/reports/${encodeURIComponent(activeProjectId)}`}
-            className="clay-button-primary shrink-0"
+            className="clay-button-secondary shrink-0"
           >
             View Full Report
             <ArrowRight className="h-4 w-4" />
@@ -601,25 +684,45 @@ export function WorkspacePage() {
         </div>
       )}
 
+      {/* Prominent Research Failure Banner */}
+      {activeProjectId && projectStatus === 'failed' && (
+        <div
+          role="alert"
+          className="clay-card border-2 border-[#FF2A85]/40 bg-[#FFF1F2] p-6"
+        >
+          <div className="flex flex-col items-start justify-between gap-4 sm:flex-row sm:items-center">
+            <div>
+              <span className="clay-pill bg-[#FF2A85] font-mono text-[11px] uppercase tracking-wider text-white">
+                Research Execution Failed
+              </span>
+              <p className="mt-2 text-sm font-bold text-[#9D174D]">
+                {error ||
+                  'Investigation halted because no credible sources were retrieved or verified. Check search provider status or refine the research query and retry.'}
+              </p>
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* Research Launcher */}
       <section className="clay-card p-6 sm:p-7">
-        <div className="mb-4 flex items-center justify-between gap-3">
-          <div className="flex items-center gap-2.5">
-            <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-[#3B5BDB]/10 text-[#3B5BDB]">
-              <Sparkles className="h-4 w-4" />
+        <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-3">
+            <div className="flex h-11 w-11 items-center justify-center rounded-2xl bg-[#5B21B6] text-white shadow-[inset_3px_3px_6px_rgba(255,255,255,0.3)]">
+              <Sparkles className="h-5 w-5" />
             </div>
             <div>
-              <h2 className="text-base font-bold text-[#1A202C]">
+              <h2 className="text-base font-extrabold text-[#111827]">
                 Research Launcher
               </h2>
-              <p className="text-xs text-[#4A5568]">
+              <p className="text-xs text-[#4B5563]">
                 Select mode, iteration limits, source preferences, language, and private RAG scope.
               </p>
             </div>
           </div>
 
           {projectStatus && (
-            <span className="rounded-full border border-[#3B5BDB]/20 bg-[#3B5BDB]/10 px-3 py-1 font-mono text-xs font-medium capitalize text-[#3B5BDB]">
+            <span className="clay-pill bg-[#00E5FF] font-mono text-xs capitalize text-[#111827]">
               Stage: {projectStatus}
             </span>
           )}
@@ -628,9 +731,9 @@ export function WorkspacePage() {
         {error && (
           <div
             role="alert"
-            className="mb-5 flex items-start gap-2.5 rounded-2xl border border-[#FA5252]/30 bg-[#FA5252]/10 px-4 py-3 text-xs leading-relaxed text-[#B91C1C]"
+            className="mb-5 flex items-start gap-2.5 rounded-2xl bg-[#FF2A85]/12 px-4 py-3 text-xs font-semibold leading-relaxed text-[#9D174D]"
           >
-            <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-[#FA5252]" />
+            <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-[#D91468]" />
             <span>{error}</span>
           </div>
         )}
@@ -639,7 +742,7 @@ export function WorkspacePage() {
           <div>
             <label
               htmlFor="workspace-query"
-              className="mb-1.5 block font-mono text-xs font-semibold uppercase tracking-wide text-[#4A5568]"
+              className="mb-1.5 block font-mono text-xs font-bold uppercase tracking-wide text-[#4B5563]"
             >
               Investigation Topic
             </label>
@@ -649,26 +752,26 @@ export function WorkspacePage() {
               value={query}
               onChange={(e) => setQuery(e.target.value)}
               placeholder="e.g., Analyse enterprise adoption, regulatory milestones, and compute bottlenecks for AI in India by 2030..."
-              className="w-full resize-none rounded-2xl border border-[#CBD5E1]/90 bg-white px-4 py-3.5 text-sm leading-relaxed text-[#1A202C] placeholder:text-[#94A3B8] focus:border-[#4C6EF5] focus:ring-4 focus:ring-[#4C6EF5]/10 focus:outline-none"
+              className="clay-input resize-none px-4 py-3.5 text-sm leading-relaxed placeholder:text-[#9CA3AF]"
             />
           </div>
 
           {/* Controls Strip */}
-          <div className="glass-panel grid gap-4 !rounded-2xl p-4 sm:grid-cols-2 lg:grid-cols-4">
+          <div className="glass-panel grid gap-4 p-4 sm:grid-cols-2 lg:grid-cols-4">
             <div>
-              <span className="mb-1.5 block font-mono text-[11px] font-semibold uppercase tracking-wide text-[#4A5568]">
+              <span className="mb-1.5 block font-mono text-[11px] font-bold uppercase tracking-wide text-[#4B5563]">
                 Research Mode
               </span>
-              <div className="inline-flex w-full rounded-xl border border-[#CBD5E1]/80 bg-white/85 p-1">
+              <div className="inline-flex w-full rounded-full bg-white p-1 shadow-[inset_3px_3px_6px_rgba(17,24,39,0.06)]">
                 {(['quick', 'standard', 'deep'] as const).map((option) => (
                   <button
                     key={option}
                     type="button"
                     onClick={() => handleModeSelect(option)}
-                    className={`flex-1 rounded-lg px-2.5 py-1.5 text-xs font-semibold capitalize transition-all ${
+                    className={`flex-1 rounded-full px-2.5 py-1.5 text-xs font-bold capitalize transition-all cursor-pointer ${
                       mode === option
-                        ? 'bg-[#3B5BDB] text-white shadow-sm'
-                        : 'text-[#4A5568] hover:text-[#1A202C]'
+                        ? 'bg-[#5B21B6] text-white shadow-sm'
+                        : 'text-[#4B5563] hover:text-[#111827]'
                     }`}
                   >
                     {option}
@@ -678,19 +781,19 @@ export function WorkspacePage() {
             </div>
 
             <div>
-              <span className="mb-1.5 block font-mono text-[11px] font-semibold uppercase tracking-wide text-[#4A5568]">
+              <span className="mb-1.5 block font-mono text-[11px] font-bold uppercase tracking-wide text-[#4B5563]">
                 Max Review Loops
               </span>
-              <div className="inline-flex w-full rounded-xl border border-[#CBD5E1]/80 bg-white/85 p-1">
+              <div className="inline-flex w-full rounded-full bg-white p-1 shadow-[inset_3px_3px_6px_rgba(17,24,39,0.06)]">
                 {([1, 2, 3] as const).map((count) => (
                   <button
                     key={count}
                     type="button"
                     onClick={() => setMaxReviewLoops(count)}
-                    className={`flex-1 rounded-lg px-2 py-1.5 font-mono text-xs font-semibold transition-all ${
+                    className={`flex-1 rounded-full px-2 py-1.5 font-mono text-xs font-bold transition-all cursor-pointer ${
                       maxReviewLoops === count
-                        ? 'bg-[#3B5BDB] text-white shadow-sm'
-                        : 'text-[#4A5568] hover:text-[#1A202C]'
+                        ? 'bg-[#5B21B6] text-white shadow-sm'
+                        : 'text-[#4B5563] hover:text-[#111827]'
                     }`}
                   >
                     {count}
@@ -702,7 +805,7 @@ export function WorkspacePage() {
             <div>
               <label
                 htmlFor="time-limit-select"
-                className="mb-1.5 block font-mono text-[11px] font-semibold uppercase tracking-wide text-[#4A5568]"
+                className="mb-1.5 block font-mono text-[11px] font-bold uppercase tracking-wide text-[#4B5563]"
               >
                 Time Limit &amp; Language
               </label>
@@ -711,7 +814,7 @@ export function WorkspacePage() {
                   id="time-limit-select"
                   value={maxExecutionSeconds}
                   onChange={(e) => setMaxExecutionSeconds(Number(e.target.value))}
-                  className="flex-1 rounded-xl border border-[#CBD5E1]/80 bg-white/90 px-2.5 py-1.5 font-mono text-xs text-[#1A202C]"
+                  className="clay-input flex-1 px-3 py-2 font-mono text-xs font-bold"
                 >
                   <option value={90}>90s</option>
                   <option value={180}>180s</option>
@@ -721,7 +824,7 @@ export function WorkspacePage() {
                   aria-label="Report output language"
                   value={language}
                   onChange={(e) => setLanguage(e.target.value as 'en' | 'hi')}
-                  className="rounded-xl border border-[#CBD5E1]/80 bg-white/90 px-2.5 py-1.5 font-mono text-xs text-[#1A202C]"
+                  className="clay-input w-28 px-3 py-2 font-mono text-xs font-bold"
                 >
                   <option value="en">EN</option>
                   <option value="hi">HI (हिन्दी)</option>
@@ -729,37 +832,24 @@ export function WorkspacePage() {
               </div>
             </div>
 
-            <div className="flex items-center justify-between gap-3 rounded-xl border border-white/80 bg-white/75 px-3.5 py-2.5">
+            <div className="flex items-center justify-between gap-3 rounded-2xl bg-white/85 px-4 py-2.5 shadow-[inset_3px_3px_6px_rgba(255,255,255,0.9)]">
               <div className="flex items-center gap-2">
-                <Database className="h-4 w-4 text-[#3B5BDB]" />
-                <span className="text-xs font-semibold text-[#1A202C]">
+                <Database className="h-4 w-4 text-[#5B21B6]" />
+                <span className="text-xs font-bold text-[#111827]">
                   Private Docs (RAG)
                 </span>
               </div>
-              <button
-                type="button"
-                role="switch"
-                aria-checked={includeRag}
-                aria-label="Include Uploaded Documents (RAG)"
-                onClick={() => setIncludeRag((prev) => !prev)}
-                className={`relative inline-flex h-6 w-11 shrink-0 cursor-pointer items-center rounded-full border transition-colors ${
-                  includeRag
-                    ? 'border-[#3B5BDB] bg-[#3B5BDB]'
-                    : 'border-[#CBD5E1] bg-[#E2E8F0]'
-                }`}
-              >
-                <span
-                  className={`inline-block h-4 w-4 transform rounded-full bg-white shadow transition-transform ${
-                    includeRag ? 'translate-x-6' : 'translate-x-1'
-                  }`}
-                />
-              </button>
+              <ClayToggle
+                checked={includeRag}
+                onChange={() => setIncludeRag((prev) => !prev)}
+                ariaLabel="Include Uploaded Documents (RAG)"
+              />
             </div>
           </div>
 
           {/* Source Category Preferences */}
           <div className="flex flex-wrap items-center gap-2">
-            <span className="font-mono text-[11px] font-semibold uppercase tracking-wide text-[#4A5568]">
+            <span className="font-mono text-[11px] font-bold uppercase tracking-wide text-[#4B5563]">
               Source Focus:
             </span>
             {SOURCE_CATEGORY_OPTIONS.map((cat) => {
@@ -769,10 +859,10 @@ export function WorkspacePage() {
                   key={cat.id}
                   type="button"
                   onClick={() => toggleSourcePreference(cat.id)}
-                  className={`rounded-full px-3 py-1 text-[11px] font-semibold transition-all ${
+                  className={`clay-interactive rounded-full px-3.5 py-1.5 text-[11px] font-bold cursor-pointer ${
                     active
-                      ? 'border border-[#3B5BDB]/30 bg-[#3B5BDB]/10 text-[#3B5BDB]'
-                      : 'border border-[#CBD5E1]/80 bg-white text-[#4A5568]'
+                      ? 'bg-[#5B21B6] text-white shadow-sm'
+                      : 'bg-white text-[#4B5563] shadow-[inset_2px_2px_5px_rgba(255,255,255,0.9),inset_-2px_-2px_5px_rgba(17,24,39,0.06)]'
                   }`}
                 >
                   {cat.label}
@@ -782,18 +872,23 @@ export function WorkspacePage() {
           </div>
 
           <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
-            <p className="font-mono text-xs text-[#4A5568]">
-              Pipeline: <span className="text-[#1A202C]">11-Role LangGraph + SSE /stream</span>
+            <p className="font-mono text-xs text-[#4B5563]">
+              Pipeline: <span className="font-bold text-[#111827]">11-Role LangGraph + SSE /stream</span>
             </p>
             <button
               type="submit"
-              disabled={isLaunching}
-              className="clay-button-primary disabled:cursor-not-allowed disabled:opacity-70"
+              disabled={isLaunching || isActiveRun}
+              className="clay-button-primary disabled:cursor-not-allowed disabled:opacity-65"
             >
               {isLaunching ? (
                 <>
                   <Loader2 className="h-4 w-4 animate-spin" />
                   Launching...
+                </>
+              ) : isActiveRun ? (
+                <>
+                  <Loader2 className="h-4 w-4 animate-spin" />
+                  Investigation Running...
                 </>
               ) : (
                 <>
@@ -806,26 +901,70 @@ export function WorkspacePage() {
         </form>
       </section>
 
+      {/* Live Progress Strip */}
+      <ClayProgressStrip
+        title={
+          projectStatus
+            ? `Pipeline Progress — ${projectStatus.toUpperCase()}`
+            : 'Pipeline Standing By'
+        }
+        subtitle={
+          liveCounters.activeAgent
+            ? `Active Agent: ${liveCounters.activeAgent}${liveCounters.activeTask ? ` — ${liveCounters.activeTask}` : ''}`
+            : activeProjectId
+              ? `Project ID: ${activeProjectId}`
+              : 'Submit an investigation topic above to stream live agent telemetry.'
+        }
+        percent={stageProgressPercent}
+        badgeText={
+          liveCounters.qualityGate
+            ? `${liveCounters.qualityGate}${liveCounters.qualityScore != null ? ` (${liveCounters.qualityScore.toFixed(0)}/100)` : ''}`
+            : `${elapsedSeconds}s elapsed`
+        }
+      />
+
       {/* Live Execution Telemetry Counters */}
-      <section aria-label="Live telemetry counters" className="grid gap-3 sm:grid-cols-3 lg:grid-cols-6">
+      <section
+        aria-label="Live telemetry counters"
+        className="grid grid-cols-2 gap-3 sm:grid-cols-4 lg:grid-cols-8"
+      >
         {[
-          { label: 'Sources Discovered', value: liveCounters.sourcesDiscovered },
-          { label: 'Sources Accepted', value: liveCounters.sourcesAccepted },
-          { label: 'Claims Extracted', value: liveCounters.claimsExtracted },
-          { label: 'Claims Verified', value: liveCounters.claimsVerified },
-          { label: 'Iterations', value: liveCounters.iterations },
-          { label: 'Elapsed Time', value: `${elapsedSeconds}s` },
-        ].map((metric) => (
-          <div key={metric.label} className="clay-card px-4 py-3">
-            <p className="font-mono text-[10px] font-semibold uppercase tracking-wide text-[#4A5568]">
-              {metric.label}
-            </p>
-            <p className="mt-1 flex items-center gap-1.5 font-mono text-lg font-bold text-[#1A202C]">
-              {metric.label === 'Elapsed Time' && <Clock className="h-4 w-4 text-[#3B5BDB]" />}
-              {metric.value}
-            </p>
-          </div>
-        ))}
+          { label: 'Sources Discovered', value: liveCounters.sourcesDiscovered, accent: 'clay-card' },
+          { label: 'Sources Accepted', value: liveCounters.sourcesAccepted, accent: 'clay-cyan' },
+          { label: 'Claims Extracted', value: liveCounters.claimsExtracted, accent: 'clay-yellow' },
+          { label: 'Claims Verified', value: liveCounters.claimsVerified, accent: 'clay-lilac' },
+          { label: 'Claims Rejected', value: liveCounters.claimsRejected, accent: 'clay-card' },
+          { label: 'Revision Cycles', value: liveCounters.iterations, accent: 'clay-card' },
+          {
+            label: 'Quality Score',
+            value: liveCounters.qualityScore != null ? `${liveCounters.qualityScore.toFixed(0)}/100` : '—',
+            accent: 'clay-cyan',
+          },
+          { label: 'Elapsed Time', value: `${elapsedSeconds}s`, accent: 'clay-magenta' },
+        ].map((metric) => {
+          const isMagenta = metric.accent === 'clay-magenta'
+          return (
+            <div key={metric.label} className={`${metric.accent} px-4 py-3.5`}>
+              <p
+                className={`font-mono text-[10px] font-bold uppercase tracking-wide ${
+                  isMagenta ? 'text-white/90' : 'text-[#4B5563]'
+                }`}
+              >
+                {metric.label}
+              </p>
+              <p
+                className={`mt-1 flex items-center gap-1.5 font-mono text-lg font-extrabold ${
+                  isMagenta ? 'text-white' : 'text-[#111827]'
+                }`}
+              >
+                {metric.label === 'Elapsed Time' && (
+                  <Clock className={`h-4 w-4 ${isMagenta ? 'text-white' : 'text-[#5B21B6]'}`} />
+                )}
+                {metric.value}
+              </p>
+            </div>
+          )
+        })}
       </section>
 
       {/* Live 11-Role Multi-Agent Monitor */}
@@ -837,7 +976,7 @@ export function WorkspacePage() {
 
       {/* Explorer Views Tabs */}
       <section className="clay-card p-6 sm:p-7">
-        <div className="mb-5 flex flex-wrap items-center gap-2 border-b border-[#E2E8F0] pb-4">
+        <div className="mb-5 flex flex-wrap items-center gap-2 border-b border-[#EDE9FE] pb-4">
           {(
             [
               {
@@ -873,10 +1012,10 @@ export function WorkspacePage() {
                 key={tab.id}
                 type="button"
                 onClick={() => setActiveTab(tab.id)}
-                className={`inline-flex items-center gap-2 rounded-xl px-4 py-2 text-xs font-semibold transition-all ${
+                className={`clay-interactive inline-flex items-center gap-2 rounded-full px-4 py-2 text-xs font-bold cursor-pointer ${
                   isActive
-                    ? 'bg-[#3B5BDB] text-white shadow-sm'
-                    : 'bg-[#F8FAFC] text-[#4A5568] hover:bg-white hover:text-[#1A202C]'
+                    ? 'bg-[#5B21B6] text-white shadow-[0_10px_20px_-6px_rgba(91,33,182,0.45)]'
+                    : 'bg-[#F3F0FF] text-[#4B5563] hover:text-[#111827]'
                 }`}
               >
                 <Icon className="h-3.5 w-3.5" />
@@ -885,7 +1024,7 @@ export function WorkspacePage() {
                   className={`rounded-full px-2 py-0.5 font-mono text-[10px] ${
                     isActive
                       ? 'bg-white/20 text-white'
-                      : 'bg-[#E2E8F0] text-[#4A5568]'
+                      : 'bg-white text-[#5B21B6]'
                   }`}
                 >
                   {tab.count}
@@ -903,17 +1042,17 @@ export function WorkspacePage() {
               {activityLog.map((item) => (
                 <li
                   key={item.id}
-                  className="rounded-2xl border border-[#E2E8F0] bg-[#F8FAFC] px-4 py-3"
+                  className="rounded-3xl bg-[#F8F7FF] px-4 py-3.5 shadow-[inset_3px_3px_6px_rgba(255,255,255,0.9),inset_-3px_-3px_6px_rgba(91,33,182,0.06)]"
                 >
                   <div className="flex flex-wrap items-center justify-between gap-2">
-                    <span className="font-mono text-xs font-semibold text-[#3B5BDB]">
+                    <span className="font-mono text-xs font-bold text-[#5B21B6]">
                       {item.agent_name}
                     </span>
-                    <span className="font-mono text-[11px] text-[#4A5568]">
+                    <span className="font-mono text-[11px] text-[#4B5563]">
                       {new Date(item.timestamp).toLocaleTimeString()}
                     </span>
                   </div>
-                  <p className="mt-1 text-xs leading-relaxed text-[#1A202C]">
+                  <p className="mt-1 text-xs leading-relaxed text-[#111827]">
                     {item.message}
                   </p>
                 </li>
@@ -924,8 +1063,8 @@ export function WorkspacePage() {
         {activeTab === 'sources' && (
           <div className="space-y-4">
             <div className="flex flex-wrap items-center justify-between gap-2">
-              <div className="flex items-center gap-2 text-xs text-[#4A5568]">
-                <Filter className="h-3.5 w-3.5" />
+              <div className="flex items-center gap-2 text-xs font-bold text-[#4B5563]">
+                <Filter className="h-3.5 w-3.5 text-[#5B21B6]" />
                 <span>Filter evaluation status:</span>
               </div>
               <div className="flex gap-2">
@@ -934,10 +1073,10 @@ export function WorkspacePage() {
                     key={f}
                     type="button"
                     onClick={() => setSourceFilter(f)}
-                    className={`rounded-full px-3 py-1 font-mono text-[11px] font-semibold capitalize ${
+                    className={`rounded-full px-3.5 py-1 font-mono text-[11px] font-bold capitalize cursor-pointer ${
                       sourceFilter === f
-                        ? 'bg-[#3B5BDB] text-white'
-                        : 'border border-[#CBD5E1] bg-white text-[#4A5568]'
+                        ? 'bg-[#5B21B6] text-white'
+                        : 'bg-[#F3F0FF] text-[#4B5563]'
                     }`}
                   >
                     {f}
@@ -947,7 +1086,13 @@ export function WorkspacePage() {
             </div>
 
             {displayedSources.length === 0 ? (
-              <EmptyTabState />
+              <EmptyTabState
+                message={
+                  evaluations.length > 0 && sourceFilter === 'rejected'
+                    ? 'No sources were rejected for this investigation.'
+                    : undefined
+                }
+              />
             ) : (
               <div className="grid gap-4 md:grid-cols-2">
                 {displayedSources.map((src) => {
@@ -955,25 +1100,23 @@ export function WorkspacePage() {
                   return (
                     <article
                       key={`${src.id}-${src.status}`}
-                      className={`rounded-2xl border p-4 ${
-                        isAccepted
-                          ? 'border-[#0CA678]/25 bg-[#F8FAFC]'
-                          : 'border-[#FA5252]/25 bg-[#FFF5F5]/60'
+                      className={`rounded-3xl p-4 shadow-[inset_3px_3px_7px_rgba(255,255,255,0.9),inset_-3px_-3px_8px_rgba(17,24,39,0.06)] ${
+                        isAccepted ? 'bg-[#F0FDFA]' : 'bg-[#FFF1F2]'
                       }`}
                     >
                       <div className="flex flex-wrap items-center justify-between gap-2">
-                        <span className="font-mono text-[11px] font-medium text-[#3B5BDB]">
+                        <span className="font-mono text-[11px] font-bold text-[#5B21B6]">
                           {src.domain} · {src.provider}
                         </span>
                         <div className="flex items-center gap-1.5">
-                          <span className="rounded-full border border-[#CBD5E1] bg-white px-2 py-0.5 font-mono text-[10px] uppercase text-[#4A5568]">
+                          <span className="rounded-full bg-white px-2.5 py-0.5 font-mono text-[10px] font-bold uppercase text-[#4B5563]">
                             {src.source_category}
                           </span>
                           <span
-                            className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 font-mono text-[10px] font-semibold uppercase ${
+                            className={`inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 font-mono text-[10px] font-bold uppercase ${
                               isAccepted
-                                ? 'bg-[#0CA678]/15 text-[#0CA678]'
-                                : 'bg-[#FA5252]/15 text-[#B91C1C]'
+                                ? 'bg-[#00E5FF]/35 text-[#111827]'
+                                : 'bg-[#FF2A85] text-white'
                             }`}
                           >
                             {isAccepted ? (
@@ -989,21 +1132,21 @@ export function WorkspacePage() {
                         href={src.url}
                         target="_blank"
                         rel="noopener noreferrer"
-                        className="mt-1.5 inline-flex items-center gap-1.5 text-sm font-semibold text-[#1A202C] hover:text-[#3B5BDB] hover:underline"
+                        className="mt-1.5 inline-flex items-center gap-1.5 text-sm font-bold text-[#111827] hover:text-[#5B21B6] hover:underline"
                       >
                         <span>{src.title || src.url}</span>
                         <ExternalLink className="h-3.5 w-3.5 shrink-0" />
                       </a>
-                      <p className="mt-2 line-clamp-2 text-xs leading-relaxed text-[#4A5568]">
+                      <p className="mt-2 line-clamp-2 text-xs leading-relaxed text-[#4B5563]">
                         {src.snippet}
                       </p>
-                      <div className="mt-3 flex flex-wrap items-center gap-3 border-t border-[#E2E8F0] pt-2 font-mono text-[10px] text-[#4A5568]">
+                      <div className="mt-3 flex flex-wrap items-center gap-3 border-t border-white pt-2 font-mono text-[10px] font-bold text-[#4B5563]">
                         <span>Relevance: {(src.relevance_score ?? 0).toFixed(2)}</span>
                         {src.credibility_score != null && (
                           <span>Credibility: {src.credibility_score.toFixed(2)}</span>
                         )}
                       </div>
-                      <p className="mt-1.5 text-[11px] text-[#4A5568]">
+                      <p className="mt-1.5 text-[11px] text-[#4B5563]">
                         <strong>Reason:</strong> {src.decision_reason}
                       </p>
                     </article>
@@ -1024,43 +1167,43 @@ export function WorkspacePage() {
                 return (
                   <article
                     key={claim.id}
-                    className="rounded-2xl border border-[#E2E8F0] bg-[#F8FAFC] p-4"
+                    className="rounded-3xl bg-[#F8F7FF] p-4 shadow-[inset_3px_3px_7px_rgba(255,255,255,0.9),inset_-3px_-3px_8px_rgba(91,33,182,0.06)]"
                   >
                     <div className="flex flex-wrap items-center justify-between gap-2">
                       <div className="flex flex-wrap items-center gap-2">
-                        <span className="rounded-full bg-[#3B5BDB]/10 px-2.5 py-0.5 font-mono text-[10px] font-semibold uppercase text-[#3B5BDB]">
+                        <span className="clay-pill bg-[#C4B5FD]/55 font-mono text-[10px] uppercase text-[#111827]">
                           {label}
                         </span>
                         {claim.entity && (
-                          <span className="rounded-full border border-[#CBD5E1] bg-white px-2 py-0.5 font-mono text-[10px] text-[#4A5568]">
+                          <span className="rounded-full bg-white px-2.5 py-0.5 font-mono text-[10px] font-semibold text-[#4B5563]">
                             {claim.entity}
                           </span>
                         )}
                         {claim.metric_value && (
-                          <span className="rounded-full border border-[#CBD5E1] bg-white px-2 py-0.5 font-mono text-[10px] text-[#1A202C]">
+                          <span className="rounded-full bg-[#FFD600]/45 px-2.5 py-0.5 font-mono text-[10px] font-bold text-[#111827]">
                             {claim.metric_value}
                           </span>
                         )}
                         {claim.timeframe && (
-                          <span className="font-mono text-[10px] text-[#4A5568]">
+                          <span className="font-mono text-[10px] text-[#4B5563]">
                             {claim.timeframe}
                           </span>
                         )}
                       </div>
-                      <span className="font-mono text-[11px] font-semibold text-[#0CA678]">
+                      <span className="clay-pill bg-[#00E5FF]/30 font-mono text-[11px] text-[#111827]">
                         Confidence: {(claim.confidence_score * 100).toFixed(0)}%
                       </span>
                     </div>
-                    <p className="mt-2 text-xs font-medium leading-relaxed text-[#1A202C]">
+                    <p className="mt-2.5 text-xs font-semibold leading-relaxed text-[#111827]">
                       {claim.claim_text}
                     </p>
                     {claim.supporting_passage && (
-                      <blockquote className="mt-2 border-l-2 border-[#3B5BDB]/40 pl-3 text-[11px] italic text-[#4A5568]">
+                      <blockquote className="mt-2 border-l-3 border-[#5B21B6]/40 pl-3 text-[11px] italic text-[#4B5563]">
                         “{claim.supporting_passage}”
                       </blockquote>
                     )}
                     {claim.contradiction_notes && (
-                      <p className="mt-2 text-[11px] text-[#4A5568]">
+                      <p className="mt-2 text-[11px] text-[#4B5563]">
                         {claim.contradiction_notes}
                       </p>
                     )}
@@ -1078,22 +1221,22 @@ export function WorkspacePage() {
               {findings.map((finding) => (
                 <article
                   key={finding.id}
-                  className="rounded-2xl border border-[#E2E8F0] bg-[#F8FAFC] p-4"
+                  className="rounded-3xl bg-[#F8F7FF] p-4 shadow-[inset_3px_3px_7px_rgba(255,255,255,0.9),inset_-3px_-3px_8px_rgba(91,33,182,0.06)]"
                 >
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <div className="flex items-center gap-2">
-                      <span className="font-mono text-xs font-semibold text-[#3B5BDB]">
+                      <span className="font-mono text-xs font-bold text-[#5B21B6]">
                         {finding.agent_name}
                       </span>
-                      <span className="rounded-full bg-white px-2.5 py-0.5 font-mono text-[10px] text-[#4A5568]">
+                      <span className="rounded-full bg-white px-2.5 py-0.5 font-mono text-[10px] font-semibold text-[#4B5563]">
                         {finding.category}
                       </span>
                     </div>
-                    <span className="rounded-full border border-[#0CA678]/25 bg-[#0CA678]/10 px-2.5 py-0.5 font-mono text-[10px] font-medium capitalize text-[#0CA678]">
+                    <span className="clay-pill bg-[#00E5FF]/30 font-mono text-[10px] capitalize text-[#111827]">
                       {finding.confidence_level}
                     </span>
                   </div>
-                  <p className="mt-2 text-xs leading-relaxed text-[#1A202C]">
+                  <p className="mt-2 text-xs leading-relaxed text-[#111827]">
                     {finding.finding_text}
                   </p>
                 </article>
@@ -1105,11 +1248,12 @@ export function WorkspacePage() {
   )
 }
 
-function EmptyTabState() {
+function EmptyTabState({ message }: { message?: string }) {
   return (
-    <div className="rounded-2xl border border-dashed border-[#CBD5E1] bg-[#F8FAFC]/80 px-6 py-10 text-center">
-      <p className="text-sm text-[#4A5568]">
-        Start an investigation to view real-time agent events, evaluated sources, and verified claims.
+    <div className="rounded-3xl bg-[#F3F0FF]/70 px-6 py-10 text-center shadow-[inset_4px_4px_10px_rgba(91,33,182,0.06),inset_-4px_-4px_10px_rgba(255,255,255,0.9)]">
+      <p className="text-sm font-medium text-[#4B5563]">
+        {message ??
+          'Start an investigation to view real-time agent events, evaluated sources, and verified claims.'}
       </p>
     </div>
   )

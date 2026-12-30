@@ -16,9 +16,11 @@ env/
 # Node / Frontend artifacts
 node_modules/
 dist/
+dev-dist/
 build/
 .vite/
 *.local
+*.log
 
 # IDE / OS files
 .vscode/
@@ -26,6 +28,9 @@ build/
 .DS_Store
 Thumbs.db
 
-# Project uploads / exports
+# Project uploads / exports / QA fixtures
 backend/uploads/
 *.pdf
+sample-audit.txt
+battery-benchmark-2025.txt
+*.tmp.txt

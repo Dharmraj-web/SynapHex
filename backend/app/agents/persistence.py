@@ -56,11 +56,21 @@ def update_project_status(
             project.error_message = error_message
         if review_iteration_count is not None:
             project.review_iteration_count = review_iteration_count
-        if status in {"completed", "failed"}:
+        if status in {"completed", "failed", "cancelled"}:
             project.completed_at = _utc_now()
         db.commit()
     finally:
         db.close()
+
+
+def _parse_iso_dt(value: str | None) -> datetime | None:
+    if not value:
+        return None
+    try:
+        dt = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        return dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt.astimezone(timezone.utc)
+    except ValueError:
+        return None
 
 
 def log_agent_execution(
@@ -75,10 +85,17 @@ def log_agent_execution(
     sources_retrieved: int | None = None,
     findings_produced: int | None = None,
     errors: list[str] | None = None,
+    started_at_iso: str | None = None,
+    completed_at_iso: str | None = None,
+    retry_count: int = 0,
+    tokens_used: int = 0,
+    contribution_to_report: str | None = None,
 ) -> None:
     """Persist an AgentExecution telemetry row using a short-lived session."""
     project_uuid = uuid.UUID(project_id)
     now = _utc_now()
+    started_dt = _parse_iso_dt(started_at_iso) or now
+    completed_dt = _parse_iso_dt(completed_at_iso) or now
     db = _open_session()
     try:
         input_summary: dict[str, Any] = {"responsibility": responsibility}
@@ -88,11 +105,15 @@ def log_agent_execution(
         output_summary: dict[str, Any] = {
             "responsibility": responsibility,
             "tasks_completed": max(0, tasks_completed),
+            "retry_count": max(0, retry_count),
+            "tokens_used": max(0, tokens_used),
         }
         if sources_retrieved is not None:
             output_summary["sources_retrieved"] = max(0, sources_retrieved)
         if findings_produced is not None:
             output_summary["findings_produced"] = max(0, findings_produced)
+        if contribution_to_report:
+            output_summary["contribution_to_report"] = contribution_to_report
         if errors:
             output_summary["errors"] = list(errors)
 
@@ -103,8 +124,8 @@ def log_agent_execution(
             input_summary=input_summary,
             output_summary=output_summary,
             error_message=error_message,
-            started_at=now,
-            completed_at=now,
+            started_at=started_dt,
+            completed_at=completed_dt,
             duration_ms=max(0, duration_ms),
         )
         db.add(execution)
@@ -123,14 +144,23 @@ def save_research_tasks(
     db = _open_session()
     try:
         for idx, item in enumerate(tasks, start=1):
-            search_query = str(item.get("search_query") or "").strip()
+            raw_queries = [
+                str(q).strip()
+                for q in (item.get("search_queries") or [])
+                if str(q).strip()
+            ]
+            primary_q = str(item.get("search_query") or "").strip()
+            if primary_q and primary_q not in raw_queries:
+                raw_queries.insert(0, primary_q)
             task = ResearchTask(
                 project_id=project_uuid,
                 agent_type=str(
-                    item.get("agent_focus") or "specialized_researcher"
+                    item.get("researcher_role")
+                    or item.get("agent_focus")
+                    or "specialized_researcher"
                 )[:64],
                 task_description=str(item.get("sub_question") or ""),
-                search_queries=[search_query] if search_query else [],
+                search_queries=raw_queries,
                 status="pending",
                 priority=idx,
             )
@@ -139,6 +169,41 @@ def save_research_tasks(
             created_ids.append(str(task.id))
         db.commit()
         return created_ids
+    finally:
+        db.close()
+
+
+def update_research_task_statuses(
+    project_id: str,
+    status_by_task_id: dict[str, str],
+) -> None:
+    """Update ResearchTask execution statuses ('completed' or 'failed') after worker runs."""
+    if not project_id or not status_by_task_id:
+        return
+    try:
+        project_uuid = uuid.UUID(project_id)
+    except ValueError:
+        return
+    now = _utc_now()
+    db = _open_session()
+    try:
+        for raw_tid, new_status in status_by_task_id.items():
+            try:
+                tid = uuid.UUID(str(raw_tid))
+            except ValueError:
+                continue
+            row = db.scalar(
+                select(ResearchTask).where(
+                    ResearchTask.id == tid,
+                    ResearchTask.project_id == project_uuid,
+                )
+            )
+            if row is None:
+                continue
+            normalized = "completed" if new_status == "completed" else "failed"
+            row.status = normalized
+            row.completed_at = now
+        db.commit()
     finally:
         db.close()
 
@@ -440,6 +505,20 @@ def save_verified_claims(
                     else None
                 ),
                 supporting_source_ids=supporting_ids,
+                contradicting_source_ids=[
+                    str(cid) for cid in (item.get("contradicting_source_ids") or []) if cid
+                ],
+                evidence_excerpts=[
+                    str(ex) for ex in (item.get("evidence_excerpts") or []) if ex
+                ],
+                claim_category=(
+                    str(item.get("claim_category"))[:64]
+                    if item.get("claim_category")
+                    else None
+                ),
+                fact_checker_explanation=(
+                    str(item.get("fact_checker_explanation") or item.get("notes") or "") or None
+                ),
                 contradiction_notes=str(item.get("notes") or "") or None,
                 confidence_score=clamped_score,
             )
@@ -457,13 +536,24 @@ def _build_full_markdown(
     citations: list[dict[str, Any]],
 ) -> str:
     section_titles = [
+        ("objectives", "Research Objectives"),
+        ("questions", "Research Questions"),
         ("introduction", "Introduction"),
+        ("background", "Background"),
         ("methodology", "Methodology"),
-        ("findings", "Research Findings"),
-        ("data_analysis", "Data Analysis"),
+        ("findings", "Detailed Findings"),
+        ("evidence_based_analysis", "Evidence-Based Analysis"),
+        ("data_analysis", "Statistical & Data Analysis"),
+        ("comparative_analysis", "Comparative Analysis"),
+        ("contradictory_evidence", "Contradictory Findings"),
+        ("stakeholder_perspectives", "Stakeholder Perspectives"),
         ("opportunities", "Opportunities"),
-        ("challenges", "Challenges"),
-        ("conclusion", "Conclusion"),
+        ("challenges", "Risks & Limitations"),
+        ("limitations", "Methodological & Evidence Limitations"),
+        ("research_gaps", "Research Gaps & Coverage Matrix"),
+        ("implications", "Future Implications"),
+        ("conclusion", "Final Conclusion & Confidence Assessment"),
+        ("appendix", "Appendix"),
     ]
     parts = [
         f"# {title}",
@@ -474,11 +564,16 @@ def _build_full_markdown(
         if body:
             parts.append(f"## {heading}\n\n{body}")
     if citations:
-        refs = "\n".join(
-            f"{idx + 1}. [{c.get('title') or c.get('url')}]({c.get('url')}) ({c.get('domain', '')})"
-            for idx, c in enumerate(citations)
-        )
-        parts.append(f"## References\n\n{refs}")
+        ref_lines = []
+        for idx, c in enumerate(citations, start=1):
+            pub = str(c.get("published_date") or "")[:10]
+            score_100 = c.get("credibility_score_100")
+            tier = str(c.get("credibility_tier") or "")
+            meta_bits = [b for b in [c.get("domain", ""), f"Published: {pub}" if pub else "", f"Credibility: {score_100}/100 ({tier})".strip() if score_100 is not None else ""] if b]
+            ref_lines.append(
+                f"{idx}. [{c.get('title') or c.get('url')}]({c.get('url')}) ({' | '.join(meta_bits)})"
+            )
+        parts.append("## References\n\n" + "\n".join(ref_lines))
     return "\n\n".join(parts)
 
 

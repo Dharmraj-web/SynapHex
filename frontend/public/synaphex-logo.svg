@@ -1,0 +1,31 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 360 100" fill="none">
+  <defs>
+    <clipPath id="synaphex-full-hex-clip">
+      <path d="M45.5 6.6a9 9 0 0 1 9 0l31 17.9a9 9 0 0 1 4.5 7.8v35.4a9 9 0 0 1-4.5 7.8l-31 17.9a9 9 0 0 1-9 0l-31-17.9A9 9 0 0 1 10 67.7V32.3a9 9 0 0 1 4.5-7.8l31-17.9Z" />
+    </clipPath>
+    <linearGradient id="syn-full-cyan" x1="10" y1="6" x2="78" y2="52" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#38F2FF" />
+      <stop offset="100%" stop-color="#00B8D9" />
+    </linearGradient>
+    <linearGradient id="syn-full-violet" x1="36" y1="24" x2="90" y2="48" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#7C3AED" />
+      <stop offset="100%" stop-color="#4C1D95" />
+    </linearGradient>
+    <linearGradient id="syn-full-yellow" x1="10" y1="54" x2="64" y2="70" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFE44D" />
+      <stop offset="100%" stop-color="#F59E0B" />
+    </linearGradient>
+    <linearGradient id="syn-full-magenta" x1="22" y1="50" x2="90" y2="96" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FF3D94" />
+      <stop offset="100%" stop-color="#DB2777" />
+    </linearGradient>
+  </defs>
+  <g clip-path="url(#synaphex-full-hex-clip)">
+    <path d="M8 2H82L71 22H32C28.7 22 26 24.7 26 28V48L8 56V2Z" fill="url(#syn-full-cyan)" />
+    <path d="M92 22H78V32C78 33.7 76.7 35 75 35H38V44.5H92V22Z" fill="url(#syn-full-violet)" />
+    <path d="M84 18L94 24V44.5H75V31.5L84 18Z" fill="url(#syn-full-violet)" />
+    <path d="M8 55.5H62V65H25C23.3 65 22 66.3 22 68V78H8V55.5Z" fill="url(#syn-full-yellow)" />
+    <path d="M92 44L74 52V72C74 75.3 71.3 78 68 78H29L18 98H92V44Z" fill="url(#syn-full-magenta)" />
+  </g>
+  <text x="108" y="62" fill="#111827" font-family="'Plus Jakarta Sans', 'Space Grotesk', sans-serif" font-size="38" font-weight="800" letter-spacing="1.5">SYNAPHEX</text>
+</svg>

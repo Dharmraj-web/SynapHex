@@ -1,5 +1,5 @@
 from typing import Any, TypeVar
-from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
+from urllib.parse import parse_qs, parse_qsl, unquote, urlencode, urlsplit, urlunsplit
 
 T = TypeVar("T")
 
@@ -21,15 +21,66 @@ _TRACKING_EXACT_PARAMS = frozenset(
 )
 
 
+def is_valid_source_url(url: str, *, allow_doc: bool = True) -> bool:
+    """Return True if URL has an explicit http(s) (or optional doc://) scheme and host."""
+    raw = url.strip()
+    if not raw:
+        return False
+    parsed = urlsplit(raw)
+    scheme = parsed.scheme.lower()
+    if scheme in {"http", "https"}:
+        return bool(parsed.netloc and parsed.hostname)
+    if allow_doc and scheme == "doc":
+        return bool(parsed.netloc)
+    return False
+
+
+def resolve_search_url(raw_url: str) -> str:
+    """Resolve protocol-relative or DuckDuckGo redirect URLs; reject relative paths like /go/v1/..."""
+    raw = raw_url.strip()
+    if not raw:
+        return ""
+
+    if raw.startswith("//"):
+        raw = f"https:{raw}"
+
+    parsed = urlsplit(raw)
+    # Handle DuckDuckGo /l/?uddg=... redirect links (relative or absolute)
+    if parsed.path in {"/l", "/l/"} and (
+        not parsed.netloc or (parsed.hostname or "").endswith("duckduckgo.com")
+    ):
+        qs = parse_qs(parsed.query)
+        uddg_vals = qs.get("uddg")
+        if uddg_vals and uddg_vals[0]:
+            candidate = unquote(uddg_vals[0]).strip()
+            return resolve_search_url(candidate)
+        return ""
+
+    # Reject relative paths (e.g., /go/v1/...) or unsupported schemes
+    if not is_valid_source_url(raw, allow_doc=False):
+        return ""
+
+    return raw
+
+
 def normalize_url(url: str) -> str:
     """Canonicalize a URL for deduplication across search and crawling."""
     raw = url.strip()
     if not raw:
         return ""
 
+    if raw.startswith("//"):
+        raw = f"https:{raw}"
+
     parsed = urlsplit(raw)
     scheme = parsed.scheme.lower()
+    if scheme not in {"http", "https", "doc"}:
+        return ""
+
     hostname = (parsed.hostname or "").lower()
+    if not hostname:
+        return ""
+
     if hostname.startswith("www."):
         hostname = hostname[4:]
 

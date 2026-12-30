@@ -9,10 +9,12 @@ import httpx
 from pydantic import BaseModel
 
 from app.core.config import settings
+from app.services.research.query_utils import sanitize_search_query
 from app.services.research.url_utils import (
     deduplicate_results,
     extract_domain,
     normalize_url,
+    resolve_search_url,
 )
 
 
@@ -33,40 +35,28 @@ class WebResearchEngine:
     TAVILY_SEARCH_URL = "https://api.tavily.com/search"
     WIKIPEDIA_API_URL = "https://en.wikipedia.org/w/api.php"
 
-    async def search(
-        self,
-        query: str,
-        max_results: int = 5,
-    ) -> list[SearchResultItem]:
-        """Search the web, normalize URLs, extract domains, and deduplicate results."""
-        cleaned_query = query.strip()
-        if not cleaned_query or max_results <= 0:
-            return []
+    def __init__(self) -> None:
+        self.last_error: str | None = None
 
-        raw_results: list[dict[str, Any]] = []
-        if settings.TAVILY_API_KEY.strip():
-            raw_results = await self._search_tavily(cleaned_query, max_results)
-
-        if not raw_results:
-            raw_results = await self._search_ddgs(cleaned_query, max_results)
-
-        if not raw_results:
-            raw_results = await self._search_wikipedia(cleaned_query, max_results)
-
+    def _convert_raw_results(self, raw_results: list[dict[str, Any]]) -> list[SearchResultItem]:
         items: list[SearchResultItem] = []
         for entry in raw_results:
-            url = str(entry.get("url") or entry.get("href") or "").strip()
+            raw_url = str(entry.get("url") or entry.get("href") or "").strip()
+            url = resolve_search_url(raw_url)
             if not url:
                 continue
             normalized = normalize_url(url)
             if not normalized:
+                continue
+            domain = extract_domain(url)
+            if not domain:
                 continue
             items.append(
                 SearchResultItem(
                     title=str(entry.get("title") or url).strip(),
                     url=url,
                     normalized_url=normalized,
-                    domain=extract_domain(url),
+                    domain=domain,
                     snippet=str(
                         entry.get("content")
                         or entry.get("body")
@@ -76,8 +66,37 @@ class WebResearchEngine:
                     source_type="web",
                 )
             )
-
         return deduplicate_results(items)
+
+    async def search(
+        self,
+        query: str,
+        max_results: int = 5,
+    ) -> list[SearchResultItem]:
+        """Search the web, normalize URLs, extract domains, and deduplicate results."""
+        self.last_error = None
+        cleaned_query = sanitize_search_query(query.strip(), max_words=10) or query.strip()
+        if not cleaned_query or max_results <= 0:
+            return []
+
+        items: list[SearchResultItem] = []
+        if settings.TAVILY_API_KEY.strip():
+            items = self._convert_raw_results(
+                await self._search_tavily(cleaned_query, max_results)
+            )
+
+        if not items:
+            items = self._convert_raw_results(
+                await self._search_ddgs(cleaned_query, max_results)
+            )
+
+        if not items:
+            # Wikipedia is strictly a last-resort fallback capped to 1 result when web search yields nothing
+            items = self._convert_raw_results(
+                await self._search_wikipedia(cleaned_query, min(1, max_results))
+            )
+
+        return items
 
     async def _search_tavily(
         self,
@@ -107,12 +126,14 @@ class WebResearchEngine:
         max_results: int,
     ) -> list[dict[str, Any]]:
         def _run_ddgs() -> list[dict[str, Any]]:
-            try:
-                with DDGS() as ddgs:
-                    results = ddgs.text(query, max_results=max_results)
-                    return list(results) if results else []
-            except DDGSException:
-                return []
+            for attempt in range(2):
+                try:
+                    with DDGS() as ddgs:
+                        results = ddgs.text(query, max_results=max_results)
+                        return list(results) if results else []
+                except (DDGSException, Exception) as exc:
+                    self.last_error = f"DDGS search error: {exc}"
+            return []
 
         return await asyncio.to_thread(_run_ddgs)
 

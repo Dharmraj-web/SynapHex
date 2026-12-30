@@ -1,5 +1,5 @@
-import { useMemo, useState } from 'react'
-import { Network } from 'lucide-react'
+import { useMemo, useRef, useState } from 'react'
+import { Download, Network, RotateCcw, ZoomIn, ZoomOut } from 'lucide-react'
 
 export interface GraphNode {
   id: string
@@ -21,21 +21,26 @@ interface KnowledgeGraphViewProps {
 }
 
 const NODE_COLORS: Record<string, { fill: string; stroke: string; badge: string }> = {
-  topic: { fill: '#3B5BDB', stroke: '#2B44B3', badge: 'bg-[#3B5BDB]/15 text-[#3B5BDB]' },
-  entity: { fill: '#0CA678', stroke: '#087F5B', badge: 'bg-[#0CA678]/15 text-[#0CA678]' },
-  claim: { fill: '#F59F00', stroke: '#B45309', badge: 'bg-[#F59F00]/15 text-[#B45309]' },
-  source: { fill: '#4C6EF5', stroke: '#364FC7', badge: 'bg-[#4C6EF5]/15 text-[#3B5BDB]' },
-  category: { fill: '#7950F2', stroke: '#5F3DC4', badge: 'bg-[#7950F2]/15 text-[#5F3DC4]' },
+  topic: { fill: '#5B21B6', stroke: '#4C1D95', badge: 'bg-[#5B21B6] text-white' },
+  entity: { fill: '#00E5FF', stroke: '#0891B2', badge: 'bg-[#00E5FF] text-[#111827]' },
+  claim: { fill: '#FFD600', stroke: '#D97706', badge: 'bg-[#FFD600] text-[#111827]' },
+  source: { fill: '#FF2A85', stroke: '#BE185D', badge: 'bg-[#FF2A85] text-white' },
+  category: { fill: '#C4B5FD', stroke: '#7C3AED', badge: 'bg-[#C4B5FD] text-[#111827]' },
 }
 
 export function KnowledgeGraphView({ nodes, edges }: KnowledgeGraphViewProps) {
+  const svgRef = useRef<SVGSVGElement | null>(null)
   const [selectedNodeId, setSelectedNodeId] = useState<string | null>(
     nodes[0]?.id ?? null,
   )
+  const [hoveredNodeId, setHoveredNodeId] = useState<string | null>(null)
+  const [zoom, setZoom] = useState(1)
+  const [pan, setPan] = useState({ x: 0, y: 0 })
+  const dragRef = useRef<{ startX: number; startY: number; origX: number; origY: number } | null>(null)
 
   const layout = useMemo(() => {
     const width = 760
-    const height = 420
+    const height = 430
     const cx = width / 2
     const cy = height / 2
     const positions = new Map<string, { x: number; y: number }>()
@@ -52,15 +57,15 @@ export function KnowledgeGraphView({ nodes, edges }: KnowledgeGraphViewProps) {
       const angle = (2 * Math.PI * idx) / Math.max(1, innerNodes.length)
       positions.set(n.id, {
         x: cx + 115 * Math.cos(angle),
-        y: cy + 95 * Math.sin(angle),
+        y: cy + 92 * Math.sin(angle),
       })
     })
 
     outerNodes.forEach((n, idx) => {
       const angle = (2 * Math.PI * idx) / Math.max(1, outerNodes.length) + 0.3
       positions.set(n.id, {
-        x: cx + 250 * Math.cos(angle),
-        y: cy + 165 * Math.sin(angle),
+        x: cx + 235 * Math.cos(angle),
+        y: cy + 150 * Math.sin(angle),
       })
     })
 
@@ -70,6 +75,11 @@ export function KnowledgeGraphView({ nodes, edges }: KnowledgeGraphViewProps) {
   const selectedNode = useMemo(
     () => nodes.find((n) => n.id === selectedNodeId) ?? nodes[0] ?? null,
     [nodes, selectedNodeId],
+  )
+
+  const hoveredNode = useMemo(
+    () => nodes.find((n) => n.id === hoveredNodeId) ?? null,
+    [nodes, hoveredNodeId],
   )
 
   const connectedEdges = useMemo(
@@ -82,11 +92,26 @@ export function KnowledgeGraphView({ nodes, edges }: KnowledgeGraphViewProps) {
     [edges, selectedNode],
   )
 
+  const handleExportSvg = () => {
+    if (!svgRef.current) return
+    const serializer = new XMLSerializer()
+    const svgString = serializer.serializeToString(svgRef.current)
+    const blob = new Blob([svgString], { type: 'image/svg+xml;charset=utf-8' })
+    const url = URL.createObjectURL(blob)
+    const link = document.createElement('a')
+    link.href = url
+    link.download = 'synaphex-knowledge-graph.svg'
+    document.body.appendChild(link)
+    link.click()
+    link.remove()
+    URL.revokeObjectURL(url)
+  }
+
   if (nodes.length === 0) {
     return (
-      <div className="rounded-2xl border border-dashed border-[#CBD5E1] bg-[#F8FAFC]/80 px-6 py-10 text-center">
-        <Network className="mx-auto mb-2 h-6 w-6 text-[#3B5BDB]" />
-        <p className="text-xs text-[#4A5568]">
+      <div className="rounded-3xl bg-[#F3F0FF]/70 px-6 py-10 text-center shadow-[inset_4px_4px_10px_rgba(91,33,182,0.06)]">
+        <Network className="mx-auto mb-2 h-6 w-6 text-[#5B21B6]" />
+        <p className="text-xs font-medium text-[#4B5563]">
           No entities or claims available yet to construct a knowledge graph.
         </p>
       </div>
@@ -94,118 +119,227 @@ export function KnowledgeGraphView({ nodes, edges }: KnowledgeGraphViewProps) {
   }
 
   return (
-    <div className="grid gap-4 lg:grid-cols-12">
-      <div className="overflow-hidden rounded-2xl border border-[#E2E8F0] bg-[#F8FAFC] p-2 lg:col-span-8">
-        <svg
-          viewBox={`0 0 ${layout.width} ${layout.height}`}
-          className="h-auto w-full"
-          role="img"
-          aria-label="Interactive Research Knowledge Graph"
-        >
-          {edges.map((edge) => {
-            const p1 = layout.positions.get(edge.source)
-            const p2 = layout.positions.get(edge.target)
-            if (!p1 || !p2) return null
-            const highlighted =
-              selectedNode &&
-              (edge.source === selectedNode.id || edge.target === selectedNode.id)
-            return (
-              <line
-                key={edge.id}
-                x1={p1.x}
-                y1={p1.y}
-                x2={p2.x}
-                y2={p2.y}
-                stroke={highlighted ? '#3B5BDB' : '#CBD5E1'}
-                strokeWidth={highlighted ? 2 : 1.1}
-                strokeDasharray={edge.relation === 'CONFLICTS_WITH' ? '4 3' : undefined}
+    <div className="space-y-3">
+      {/* Toolbar: Legend + Zoom + Export */}
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="flex flex-wrap items-center gap-2">
+          {Object.entries(NODE_COLORS).map(([type, cfg]) => (
+            <span
+              key={type}
+              className="inline-flex items-center gap-1.5 rounded-full bg-[#F8F7FF] px-2.5 py-1 font-mono text-[10px] font-bold uppercase text-[#111827] shadow-xs"
+            >
+              <span
+                className="h-2.5 w-2.5 rounded-full"
+                style={{ backgroundColor: cfg.fill }}
               />
-            )
-          })}
+              {type}
+            </span>
+          ))}
+        </div>
 
-          {nodes.map((node) => {
-            const pos = layout.positions.get(node.id)
-            if (!pos) return null
-            const colors = NODE_COLORS[node.type] ?? NODE_COLORS.source
-            const isSelected = selectedNode?.id === node.id
-            const radius = node.type === 'topic' ? 20 : node.type === 'entity' ? 14 : 11
-
-            return (
-              <g
-                key={node.id}
-                transform={`translate(${pos.x}, ${pos.y})`}
-                onClick={() => setSelectedNodeId(node.id)}
-                className="cursor-pointer"
-              >
-                <circle
-                  r={radius}
-                  fill={colors.fill}
-                  stroke={isSelected ? '#1A202C' : colors.stroke}
-                  strokeWidth={isSelected ? 3 : 1.5}
-                />
-                <text
-                  y={radius + 13}
-                  textAnchor="middle"
-                  className="fill-[#1A202C] text-[10px] font-medium"
-                >
-                  {node.label.slice(0, 22)}
-                </text>
-              </g>
-            )
-          })}
-        </svg>
+        <div className="flex items-center gap-1.5">
+          <button
+            type="button"
+            aria-label="Zoom in knowledge graph"
+            onClick={() => setZoom((z) => Math.min(2.2, Number((z + 0.2).toFixed(1))))}
+            className="clay-button-secondary !h-8 !w-8 !p-0"
+          >
+            <ZoomIn className="h-3.5 w-3.5" />
+          </button>
+          <button
+            type="button"
+            aria-label="Zoom out knowledge graph"
+            onClick={() => setZoom((z) => Math.max(0.6, Number((z - 0.2).toFixed(1))))}
+            className="clay-button-secondary !h-8 !w-8 !p-0"
+          >
+            <ZoomOut className="h-3.5 w-3.5" />
+          </button>
+          <button
+            type="button"
+            aria-label="Reset knowledge graph view"
+            onClick={() => {
+              setZoom(1)
+              setPan({ x: 0, y: 0 })
+            }}
+            className="clay-button-secondary !h-8 !w-8 !p-0"
+          >
+            <RotateCcw className="h-3.5 w-3.5" />
+          </button>
+          <button
+            type="button"
+            onClick={handleExportSvg}
+            className="clay-button-secondary !py-1.5 !px-3 text-[11px]"
+          >
+            <Download className="h-3.5 w-3.5" />
+            Export SVG
+          </button>
+        </div>
       </div>
 
-      <aside className="rounded-2xl border border-[#E2E8F0] bg-white p-4 lg:col-span-4">
-        <p className="font-mono text-[10px] font-semibold uppercase tracking-wide text-[#4A5568]">
-          Selected Graph Node
-        </p>
-        {selectedNode ? (
-          <div className="mt-2 space-y-3">
-            <span
-              className={`inline-block rounded-full px-2.5 py-0.5 font-mono text-[10px] font-semibold uppercase ${(NODE_COLORS[selectedNode.type] ?? NODE_COLORS.source).badge}`}
-            >
-              {selectedNode.type}
-            </span>
-            <h3 className="text-sm font-bold text-[#1A202C]">
-              {selectedNode.label}
-            </h3>
-            {selectedNode.metadata && (
-              <div className="space-y-1 rounded-xl bg-[#F8FAFC] p-3 text-[11px] text-[#4A5568]">
-                {Object.entries(selectedNode.metadata)
-                  .filter(([, v]) => v !== null && v !== undefined && v !== '')
-                  .slice(0, 4)
-                  .map(([k, v]) => (
-                    <p key={k} className="break-words">
-                      <strong className="text-[#1A202C]">{k}:</strong>{' '}
-                      {String(v)}
-                    </p>
-                  ))}
-              </div>
-            )}
-            <div>
-              <p className="font-mono text-[10px] font-semibold uppercase text-[#4A5568]">
-                Relationships ({connectedEdges.length})
-              </p>
-              <ul className="mt-1.5 max-h-40 space-y-1 overflow-y-auto text-[11px] text-[#4A5568]">
-                {connectedEdges.slice(0, 8).map((edge) => {
-                  const otherId =
-                    edge.source === selectedNode.id ? edge.target : edge.source
-                  const otherNode = nodes.find((n) => n.id === otherId)
-                  return (
-                    <li key={edge.id} className="truncate">
-                      <span className="font-mono text-[10px] text-[#3B5BDB]">
-                        {edge.relation}
-                      </span>{' '}
-                      → {otherNode?.label || otherId}
-                    </li>
-                  )
-                })}
-              </ul>
+      <div className="grid gap-4 lg:grid-cols-12">
+        <div
+          className="relative overflow-hidden rounded-3xl bg-[#F8F7FF] p-3 shadow-[inset_4px_4px_10px_rgba(91,33,182,0.06),inset_-4px_-4px_10px_rgba(255,255,255,0.9)] lg:col-span-8"
+          onPointerDown={(e) => {
+            if ((e.target as HTMLElement).closest('[role="button"]')) return
+            dragRef.current = {
+              startX: e.clientX,
+              startY: e.clientY,
+              origX: pan.x,
+              origY: pan.y,
+            }
+          }}
+          onPointerMove={(e) => {
+            if (!dragRef.current) return
+            setPan({
+              x: dragRef.current.origX + (e.clientX - dragRef.current.startX),
+              y: dragRef.current.origY + (e.clientY - dragRef.current.startY),
+            })
+          }}
+          onPointerUp={() => {
+            dragRef.current = null
+          }}
+          onPointerLeave={() => {
+            dragRef.current = null
+          }}
+        >
+          {hoveredNode && (
+            <div className="pointer-events-none absolute top-3 left-3 z-10 max-w-xs rounded-2xl bg-white/95 px-3 py-2 text-[11px] shadow-md">
+              <span className="font-mono text-[10px] font-bold uppercase text-[#5B21B6]">
+                {hoveredNode.type}
+              </span>
+              <p className="font-bold text-[#111827]">{hoveredNode.label}</p>
             </div>
-          </div>
-        ) : null}
-      </aside>
+          )}
+
+          <svg
+            ref={svgRef}
+            viewBox={`0 0 ${layout.width} ${layout.height}`}
+            className="h-auto w-full touch-none select-none"
+            role="img"
+            aria-label="Interactive Research Knowledge Graph"
+          >
+            <g
+              transform={`translate(${layout.width / 2 + pan.x}, ${layout.height / 2 + pan.y}) scale(${zoom}) translate(${-layout.width / 2}, ${-layout.height / 2})`}
+            >
+              {edges.map((edge) => {
+                const p1 = layout.positions.get(edge.source)
+                const p2 = layout.positions.get(edge.target)
+                if (!p1 || !p2) return null
+                const highlighted =
+                  selectedNode &&
+                  (edge.source === selectedNode.id || edge.target === selectedNode.id)
+                return (
+                  <line
+                    key={edge.id}
+                    x1={p1.x}
+                    y1={p1.y}
+                    x2={p2.x}
+                    y2={p2.y}
+                    stroke={highlighted ? '#5B21B6' : '#CBD5E1'}
+                    strokeWidth={highlighted ? 2.4 : 1.2}
+                    strokeDasharray={edge.relation === 'CONFLICTS_WITH' ? '4 3' : undefined}
+                  />
+                )
+              })}
+
+              {nodes.map((node) => {
+                const pos = layout.positions.get(node.id)
+                if (!pos) return null
+                const colors = NODE_COLORS[node.type] ?? NODE_COLORS.source
+                const isSelected = selectedNode?.id === node.id
+                const radius = node.type === 'topic' ? 21 : node.type === 'entity' ? 15 : 12
+
+                return (
+                  <g
+                    key={node.id}
+                    transform={`translate(${pos.x}, ${pos.y})`}
+                    onClick={() => setSelectedNodeId(node.id)}
+                    onMouseEnter={() => setHoveredNodeId(node.id)}
+                    onMouseLeave={() => setHoveredNodeId(null)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter' || e.key === ' ') {
+                        e.preventDefault()
+                        setSelectedNodeId(node.id)
+                      }
+                    }}
+                    tabIndex={0}
+                    role="button"
+                    aria-label={`${node.type} node: ${node.label}`}
+                    className="cursor-pointer focus:outline-none"
+                  >
+                    <circle
+                      r={radius}
+                      fill={colors.fill}
+                      stroke={isSelected ? '#111827' : colors.stroke}
+                      strokeWidth={isSelected ? 3.5 : 1.5}
+                    />
+                    <text
+                      y={radius + 14}
+                      textAnchor="middle"
+                      className="fill-[#111827] text-[10px] font-bold"
+                    >
+                      {node.label.length > 22
+                        ? `${node.label.slice(0, 20)}…`
+                        : node.label}
+                    </text>
+                  </g>
+                )
+              })}
+            </g>
+          </svg>
+        </div>
+
+        <aside className="rounded-3xl bg-[#F8F7FF] p-5 shadow-[inset_4px_4px_10px_rgba(91,33,182,0.06),inset_-4px_-4px_10px_rgba(255,255,255,0.9)] lg:col-span-4">
+          <p className="font-mono text-[10px] font-bold uppercase tracking-wide text-[#5B21B6]">
+            Selected Graph Node
+          </p>
+          {selectedNode ? (
+            <div className="mt-2.5 space-y-3">
+              <span
+                className={`clay-pill !py-0.5 !px-3 font-mono text-[10px] uppercase ${(NODE_COLORS[selectedNode.type] ?? NODE_COLORS.source).badge}`}
+              >
+                {selectedNode.type}
+              </span>
+              <h3 className="text-sm font-extrabold text-[#111827]">
+                {selectedNode.label}
+              </h3>
+              {selectedNode.metadata && (
+                <div className="space-y-1 rounded-2xl bg-white p-3 text-[11px] text-[#4B5563]">
+                  {Object.entries(selectedNode.metadata)
+                    .filter(([, v]) => v !== null && v !== undefined && v !== '')
+                    .slice(0, 4)
+                    .map(([k, v]) => (
+                      <p key={k} className="break-words">
+                        <strong className="text-[#111827]">{k}:</strong>{' '}
+                        {String(v)}
+                      </p>
+                    ))}
+                </div>
+              )}
+              <div>
+                <p className="font-mono text-[10px] font-bold uppercase text-[#4B5563]">
+                  Relationships ({connectedEdges.length})
+                </p>
+                <ul className="mt-1.5 max-h-40 space-y-1 overflow-y-auto text-[11px] text-[#4B5563]">
+                  {connectedEdges.slice(0, 8).map((edge) => {
+                    const otherId =
+                      edge.source === selectedNode.id ? edge.target : edge.source
+                    const otherNode = nodes.find((n) => n.id === otherId)
+                    return (
+                      <li key={edge.id} className="truncate">
+                        <span className="font-mono text-[10px] font-bold text-[#5B21B6]">
+                          {edge.relation}
+                        </span>{' '}
+                        → {otherNode?.label || otherId}
+                      </li>
+                    )
+                  })}
+                </ul>
+              </div>
+            </div>
+          ) : null}
+        </aside>
+      </div>
     </div>
   )
 }

@@ -16,6 +16,7 @@ from tenacity import (
 from app.core.cache import TTLCache
 from app.core.config import settings
 from app.services.llm.base import BaseLLMProvider, LLMResponse
+from app.services.llm.json_repair import parse_and_validate_json
 
 _EMBEDDING_CACHE: TTLCache[list[float]] = TTLCache(max_entries=512, ttl_seconds=900.0)
 
@@ -137,44 +138,69 @@ class GeminiProvider(BaseLLMProvider):
         response_schema: type[BaseModel],
         system_instruction: str | None = None,
         temperature: float = 0.1,
+        max_repair_attempts: int = 3,
     ) -> LLMResponse:
         client = self._get_client()
-        config = types.GenerateContentConfig(
-            temperature=temperature,
-            system_instruction=system_instruction,
-            response_mime_type="application/json",
-            response_schema=response_schema,
-        )
-
+        attempts = max(1, min(3, max_repair_attempts))
+        total_input_tokens = 0
+        total_output_tokens = 0
         start = time.perf_counter()
-        response = await self._run_with_retry(
-            client.models.generate_content,
-            model=self._model_name,
-            contents=prompt,
-            config=config,
-        )
-        latency_ms = int((time.perf_counter() - start) * 1000)
+        last_error: Exception | None = None
+        current_prompt = prompt
 
-        input_tokens, output_tokens = _extract_token_usage(response)
-        raw_text = getattr(response, "text", None) or ""
-        parsed_obj = getattr(response, "parsed", None)
+        for attempt in range(attempts):
+            config = types.GenerateContentConfig(
+                temperature=temperature if attempt == 0 else 0.0,
+                system_instruction=system_instruction,
+                response_mime_type="application/json",
+                response_schema=response_schema,
+                max_output_tokens=8192,
+            )
 
-        if isinstance(parsed_obj, response_schema):
-            validated = parsed_obj
-        elif parsed_obj is not None:
-            validated = response_schema.model_validate(parsed_obj)
-        else:
-            validated = response_schema.model_validate_json(raw_text)
+            response = await self._run_with_retry(
+                client.models.generate_content,
+                model=self._model_name,
+                contents=current_prompt,
+                config=config,
+            )
 
-        return LLMResponse(
-            text=raw_text or validated.model_dump_json(),
-            provider=self.provider_name,
-            model_name=self._model_name,
-            input_tokens=input_tokens,
-            output_tokens=output_tokens,
-            latency_ms=latency_ms,
-            parsed=validated,
-        )
+            in_tok, out_tok = _extract_token_usage(response)
+            total_input_tokens += in_tok
+            total_output_tokens += out_tok
+
+            raw_text = getattr(response, "text", None) or ""
+            parsed_obj = getattr(response, "parsed", None)
+
+            try:
+                if isinstance(parsed_obj, response_schema):
+                    validated = parsed_obj
+                elif parsed_obj is not None:
+                    validated = response_schema.model_validate(parsed_obj)
+                else:
+                    validated, _ = parse_and_validate_json(raw_text, response_schema)
+
+                latency_ms = int((time.perf_counter() - start) * 1000)
+                return LLMResponse(
+                    text=raw_text or validated.model_dump_json(),
+                    provider=self.provider_name,
+                    model_name=self._model_name,
+                    input_tokens=total_input_tokens,
+                    output_tokens=total_output_tokens,
+                    latency_ms=latency_ms,
+                    parsed=validated,
+                )
+            except (ValidationError, ValueError) as exc:
+                last_error = exc
+                if attempt + 1 < attempts:
+                    schema_json = response_schema.model_json_schema()
+                    current_prompt = (
+                        f"{prompt}\n\n"
+                        f"[SCHEMA REPAIR ATTEMPT {attempt + 1}] Previous output failed validation: {exc}. "
+                        f"Return complete, non-truncated, valid JSON strictly matching: {schema_json}"
+                    )
+
+        assert last_error is not None
+        raise last_error
 
     async def embed_text(self, text: str) -> list[float]:
         cache_key = f"{self._embedding_model}:{text}"
@@ -198,3 +224,50 @@ class GeminiProvider(BaseLLMProvider):
         vector = list(embeddings[0].values)
         _EMBEDDING_CACHE.set(cache_key, vector)
         return vector
+
+    async def embed_texts(self, texts: list[str]) -> list[list[float]]:
+        """Batch-embed multiple texts via Gemini's batch embed_content API with caching."""
+        if not texts:
+            return []
+
+        results: list[list[float] | None] = [None] * len(texts)
+        uncached_indices: list[int] = []
+        uncached_texts: list[str] = []
+
+        for idx, text in enumerate(texts):
+            cache_key = f"{self._embedding_model}:{text}"
+            cached = _EMBEDDING_CACHE.get(cache_key)
+            if cached is not None:
+                results[idx] = list(cached)
+            else:
+                uncached_indices.append(idx)
+                uncached_texts.append(text)
+
+        if uncached_texts:
+            client = self._get_client()
+            config = types.EmbedContentConfig(output_dimensionality=768)
+            batch_size = 32
+            for start in range(0, len(uncached_texts), batch_size):
+                batch_slice = uncached_texts[start : start + batch_size]
+                index_slice = uncached_indices[start : start + batch_size]
+                resp = await self._run_with_retry(
+                    client.models.embed_content,
+                    model=self._embedding_model,
+                    contents=batch_slice,
+                    config=config,
+                )
+                embeddings = getattr(resp, "embeddings", None) or []
+                if len(embeddings) != len(batch_slice):
+                    raise RuntimeError(
+                        f"Gemini batch embedding returned {len(embeddings)} vectors for {len(batch_slice)} texts."
+                    )
+                for local_idx, emb_obj in enumerate(embeddings):
+                    vec = list(emb_obj.values)
+                    orig_idx = index_slice[local_idx]
+                    results[orig_idx] = vec
+                    _EMBEDDING_CACHE.set(
+                        f"{self._embedding_model}:{batch_slice[local_idx]}",
+                        vec,
+                    )
+
+        return [vec for vec in results if vec is not None]

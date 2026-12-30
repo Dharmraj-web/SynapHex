@@ -1,3 +1,4 @@
+from datetime import datetime, timezone
 import asyncio
 import json
 import time
@@ -16,14 +17,20 @@ from fastapi import (
 )
 from fastapi.responses import StreamingResponse
 import jwt
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.agents.graph import run_research_pipeline
 from app.api.deps import get_current_user
 from app.core.database import SessionLocal, get_db, get_engine
-from app.core.runtime_state import is_run_active, request_cancellation
+from app.core.runtime_state import (
+    consume_stream_ticket_async,
+    is_run_active,
+    issue_stream_ticket_async,
+    request_cancellation,
+)
 from app.core.security import decode_access_token
+from app.models.document import Document
 from app.models.research import (
     AgentExecution,
     GeneratedReport,
@@ -43,17 +50,21 @@ from app.schemas.project import (
     ProjectCreate,
     ProjectResponse,
     ProjectRunResponse,
+    ProjectStatsResponse,
     ReportAskRequest,
     ReportAskResponse,
     ReportCitationResponse,
     ReportComparisonResponse,
+    ReportConversationMessageResponse,
     ResearchSourceResponse,
     SourceEvaluationResponse,
     SourceEvaluationsSummaryResponse,
+    StreamTicketResponse,
     VerifiedClaimResponse,
 )
 from app.services.export import render_report_docx, render_report_pdf
 from app.services.llm import get_llm_provider, record_usage
+from app.services.notifications import create_notification
 from app.services.research.knowledge_graph import build_knowledge_graph
 from app.services.research.relevance import _tokenize
 
@@ -117,6 +128,9 @@ def _serialize_execution(row: AgentExecution) -> dict[str, Any]:
         "errors": out_sum.get("errors"),
         "error_message": row.error_message,
         "duration_ms": row.duration_ms,
+        "retry_count": int(out_sum.get("retry_count") or 0),
+        "tokens_used": int(out_sum.get("tokens_used") or 0),
+        "contribution_to_report": out_sum.get("contribution_to_report"),
         "started_at": row.started_at.isoformat() if row.started_at else None,
         "completed_at": row.completed_at.isoformat() if row.completed_at else None,
     }
@@ -170,6 +184,7 @@ def _serialize_verified_claim(row: VerifiedClaim) -> dict[str, Any]:
         "id": str(row.id),
         "claim_id": row.claim_key or str(row.id),
         "claim_text": row.claim_text,
+        "claim_category": getattr(row, "claim_category", None),
         "verification_status": row.verification_status,
         "verification_label": row.verification_label or row.verification_status,
         "entity": row.entity,
@@ -178,6 +193,9 @@ def _serialize_verified_claim(row: VerifiedClaim) -> dict[str, Any]:
         "source_url": row.source_url,
         "supporting_passage": row.supporting_passage,
         "supporting_source_ids": list(row.supporting_source_ids or []),
+        "contradicting_source_ids": list(getattr(row, "contradicting_source_ids", None) or []),
+        "evidence_excerpts": list(getattr(row, "evidence_excerpts", None) or []),
+        "fact_checker_explanation": getattr(row, "fact_checker_explanation", None) or row.contradiction_notes,
         "contradiction_notes": row.contradiction_notes,
         "confidence_score": row.confidence_score,
         "created_at": row.created_at.isoformat() if row.created_at else None,
@@ -195,22 +213,39 @@ def _serialize_finding(row: ResearchFinding) -> dict[str, Any]:
     }
 
 
-def _resolve_stream_user(
+async def _resolve_stream_user(
     request: Request,
+    project_id: uuid.UUID,
+    ticket: str | None,
     token: str | None,
     db: Session,
 ) -> User:
-    raw_token = (token or "").strip()
-    if not raw_token:
-        auth_header = request.headers.get("authorization", "")
-        if auth_header.lower().startswith("bearer "):
-            raw_token = auth_header[7:].strip()
-
     unauthorized_exc = HTTPException(
         status_code=status.HTTP_401_UNAUTHORIZED,
         detail="Invalid or missing authentication credentials.",
         headers={"WWW-Authenticate": "Bearer"},
     )
+
+    if ticket:
+        ticket_user_id = await consume_stream_ticket_async(ticket, str(project_id))
+        if not ticket_user_id:
+            raise unauthorized_exc
+        try:
+            user_id = uuid.UUID(ticket_user_id)
+        except ValueError as exc:
+            raise unauthorized_exc from exc
+        user = db.scalar(select(User).where(User.id == user_id))
+        if user is None or not user.is_active:
+            raise unauthorized_exc
+        return user
+
+    raw_token = ""
+    auth_header = request.headers.get("authorization", "")
+    if auth_header.lower().startswith("bearer "):
+        raw_token = auth_header[7:].strip()
+    elif token:
+        raw_token = token.strip()
+
     if not raw_token:
         raise unauthorized_exc
 
@@ -263,14 +298,85 @@ def create_project(
 def list_projects(
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
-) -> list[ResearchProject]:
+) -> list[ProjectResponse]:
     """List all research projects owned by the authenticated user."""
     projects = db.scalars(
         select(ResearchProject)
         .where(ResearchProject.user_id == current_user.id)
         .order_by(ResearchProject.created_at.desc())
     ).all()
-    return list(projects)
+
+    claim_counts_rows = db.execute(
+        select(VerifiedClaim.project_id, func.count(VerifiedClaim.id))
+        .join(ResearchProject, VerifiedClaim.project_id == ResearchProject.id)
+        .where(ResearchProject.user_id == current_user.id)
+        .group_by(VerifiedClaim.project_id)
+    ).all()
+    claims_by_project = {pid: int(cnt) for pid, cnt in claim_counts_rows}
+
+    return [
+        ProjectResponse(
+            id=p.id,
+            title=p.title,
+            query=p.query,
+            status=p.status,
+            config=p.config,
+            review_iteration_count=p.review_iteration_count,
+            verified_claims_count=claims_by_project.get(p.id, 0),
+            error_message=p.error_message,
+            created_at=p.created_at,
+            updated_at=p.updated_at,
+            completed_at=p.completed_at,
+        )
+        for p in projects
+    ]
+
+
+@router.get("/stats", response_model=ProjectStatsResponse)
+def get_project_stats(
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> ProjectStatsResponse:
+    """Return aggregate workspace KPI counts for the authenticated user."""
+    total_projects = int(
+        db.scalar(
+            select(func.count(ResearchProject.id)).where(
+                ResearchProject.user_id == current_user.id
+            )
+        )
+        or 0
+    )
+    completed_reports = int(
+        db.scalar(
+            select(func.count(ResearchProject.id)).where(
+                ResearchProject.user_id == current_user.id,
+                ResearchProject.status == "completed",
+            )
+        )
+        or 0
+    )
+    saved_documents = int(
+        db.scalar(
+            select(func.count(Document.id)).where(
+                Document.user_id == current_user.id
+            )
+        )
+        or 0
+    )
+    verified_claims = int(
+        db.scalar(
+            select(func.count(VerifiedClaim.id))
+            .join(ResearchProject, VerifiedClaim.project_id == ResearchProject.id)
+            .where(ResearchProject.user_id == current_user.id)
+        )
+        or 0
+    )
+    return ProjectStatsResponse(
+        total_projects=total_projects,
+        completed_reports=completed_reports,
+        saved_documents=saved_documents,
+        verified_claims=verified_claims,
+    )
 
 
 @router.get("/compare", response_model=ReportComparisonResponse)
@@ -409,6 +515,11 @@ def run_project(
     }:
         return ProjectRunResponse(project_id=pid_str, status="already_running")
 
+    project.error_message = None
+    project.completed_at = None
+    project.status = "pending"
+    db.commit()
+
     background_tasks.add_task(
         run_research_pipeline,
         pid_str,
@@ -434,9 +545,23 @@ def cancel_project(
     pid_str = str(project.id)
     request_cancellation(pid_str)
     if project.status in {"pending", "planning", "researching", "analyzing", "reviewing"}:
-        project.status = "failed"
+        project.status = "cancelled"
         project.error_message = "Cancelled by user."
+        project.completed_at = datetime.now(timezone.utc)
         db.commit()
+        project_label = (
+            getattr(project, "title", None)
+            or getattr(project, "query", None)
+            or "research project"
+        )
+        create_notification(
+            user_id=current_user.id,
+            type="research_cancelled",
+            title="Investigation cancelled",
+            message=f'Stopped run for "{project_label}".',
+            link_url=f"/workspace?projectId={pid_str}",
+            db=db,
+        )
     return ProjectRunResponse(project_id=pid_str, status="cancelled")
 
 
@@ -661,6 +786,11 @@ async def ask_project_report(
             domain=str(item.get("domain") or ""),
             source_category=item.get("source_category"),
             credibility_score=item.get("credibility_score"),
+            credibility_score_100=item.get("credibility_score_100"),
+            credibility_tier=item.get("credibility_tier"),
+            published_date=str(item.get("published_date")) if item.get("published_date") else None,
+            author=item.get("author"),
+            organization=item.get("organization"),
             provider=item.get("provider"),
             supporting_passage=item.get("supporting_passage"),
         )
@@ -694,6 +824,36 @@ async def ask_project_report(
         answer=llm_resp.text.strip(),
         citations=citations[:5],
     )
+
+
+@router.get(
+    "/{project_id}/report/conversations",
+    response_model=list[ReportConversationMessageResponse],
+)
+def list_report_conversations(
+    project_id: uuid.UUID,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> list[ReportConversationMessageResponse]:
+    """Return persisted Report Q&A messages for a user-owned project."""
+    project = _get_user_project_or_404(db, project_id, current_user.id)
+    rows = db.scalars(
+        select(ResearchConversation)
+        .where(
+            ResearchConversation.user_id == current_user.id,
+            ResearchConversation.project_id == project.id,
+        )
+        .order_by(ResearchConversation.created_at.asc())
+    ).all()
+    return [
+        ReportConversationMessageResponse(
+            id=str(row.id),
+            role=row.role,
+            message=row.message,
+            created_at=row.created_at,
+        )
+        for row in rows
+    ]
 
 
 @router.get(
@@ -732,6 +892,11 @@ def get_project_report(
             domain=str(item.get("domain") or ""),
             source_category=item.get("source_category"),
             credibility_score=item.get("credibility_score"),
+            credibility_score_100=item.get("credibility_score_100"),
+            credibility_tier=item.get("credibility_tier"),
+            published_date=str(item.get("published_date")) if item.get("published_date") else None,
+            author=item.get("author"),
+            organization=item.get("organization"),
             provider=item.get("provider"),
             supporting_passage=item.get("supporting_passage"),
         )
@@ -810,16 +975,32 @@ def export_project_report_docx(
     )
 
 
+@router.post(
+    "/{project_id}/stream-ticket",
+    response_model=StreamTicketResponse,
+)
+async def create_stream_ticket(
+    project_id: uuid.UUID,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> StreamTicketResponse:
+    """Issue a short-lived single-use opaque ticket for SSE streaming without exposing JWT in URLs."""
+    project = _get_user_project_or_404(db, project_id, current_user.id)
+    ticket = await issue_stream_ticket_async(str(current_user.id), str(project.id), ttl_seconds=60.0)
+    return StreamTicketResponse(ticket=ticket, expires_in_seconds=60)
+
+
 @router.get("/{project_id}/stream")
 async def stream_project_events(
     project_id: uuid.UUID,
     request: Request,
+    ticket: str | None = Query(default=None),
     token: str | None = Query(default=None),
     last_event_id: int | None = Query(default=None),
     db: Session = Depends(get_db),
 ) -> StreamingResponse:
     """Stream real-time project, agent, source, and finding updates over SSE with resume support."""
-    user = _resolve_stream_user(request, token, db)
+    user = await _resolve_stream_user(request, project_id, ticket, token, db)
     _get_user_project_or_404(db, project_id, user.id)
 
     header_last_id = request.headers.get("last-event-id")
@@ -872,6 +1053,11 @@ async def stream_project_events(
                         .where(VerifiedClaim.project_id == project.id)
                         .order_by(VerifiedClaim.created_at.asc())
                     ).all()
+                    latest_report = session.scalar(
+                        select(GeneratedReport)
+                        .where(GeneratedReport.project_id == project.id)
+                        .order_by(GeneratedReport.version.desc())
+                    )
 
                     executions = [_serialize_execution(r) for r in exec_rows]
                     sources = [_serialize_source(r) for r in src_rows]
@@ -894,6 +1080,36 @@ async def stream_project_events(
                         for c in claims
                         if c.get("verification_label") in {"verified", "partially_verified"}
                         or c.get("verification_status") in {"supported", "partially_supported"}
+                    )
+                    claims_rejected = sum(
+                        1
+                        for c in claims
+                        if c.get("verification_label") in {"unsupported", "conflicting", "outdated"}
+                        or c.get("verification_status") in {"unsupported", "contradicted"}
+                    )
+                    q_eval = (
+                        (latest_report.structured_sections or {}).get("_quality_evaluation")
+                        if latest_report and isinstance(latest_report.structured_sections, dict)
+                        else None
+                    )
+                    quality_gate_status = q_eval.get("quality_gate") if isinstance(q_eval, dict) else None
+                    quality_score = q_eval.get("overall_score") if isinstance(q_eval, dict) else None
+                    active_exec = next(
+                        (e for e in reversed(executions) if e.get("status") in {"running", "started", "in_progress"}),
+                        executions[-1] if executions else None,
+                    )
+                    active_agent = active_exec.get("agent_name") if active_exec else None
+                    active_task = (active_exec.get("assigned_task") or active_exec.get("responsibility")) if active_exec else None
+                    completed_roles = {
+                        str(e.get("agent_name") or "").lower()
+                        for e in executions
+                        if e.get("status") in {"completed", "degraded"}
+                    }
+                    # Real execution progress computed strictly from completed pipeline roles (8 core pipeline stages)
+                    progress_percent = (
+                        100
+                        if project.status == "completed"
+                        else min(95, round((len(completed_roles) / 8.0) * 100))
                     )
                     project_status = project.status
                     error_message = project.error_message
@@ -963,6 +1179,12 @@ async def stream_project_events(
                     "sources_rejected": sources_rejected,
                     "claims_extracted": claims_extracted,
                     "claims_verified": claims_verified,
+                    "claims_rejected": claims_rejected,
+                    "active_agent": active_agent,
+                    "active_task": active_task,
+                    "quality_gate": quality_gate_status,
+                    "quality_score": quality_score,
+                    "progress_percent": progress_percent,
                     "claims": claims,
                     "iterations": project.review_iteration_count,
                 }
@@ -982,7 +1204,7 @@ async def stream_project_events(
                     )
                     yield f"id: {event_seq}\ndata: {heartbeat}\n\n"
 
-                if project_status in ("completed", "failed"):
+                if project_status in ("completed", "failed", "cancelled"):
                     break
 
                 await asyncio.sleep(1.5)

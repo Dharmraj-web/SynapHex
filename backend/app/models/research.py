@@ -39,6 +39,7 @@ PROJECT_STATUS_ENUM = Enum(
     "reviewing",
     "completed",
     "failed",
+    "cancelled",
     name="project_status_enum",
 )
 
@@ -580,6 +581,20 @@ class VerifiedClaim(Base):
         default=list,
         server_default=text("'[]'::jsonb"),
     )
+    contradicting_source_ids: Mapped[list[str]] = mapped_column(
+        JSONB,
+        nullable=False,
+        default=list,
+        server_default=text("'[]'::jsonb"),
+    )
+    evidence_excerpts: Mapped[list[str]] = mapped_column(
+        JSONB,
+        nullable=False,
+        default=list,
+        server_default=text("'[]'::jsonb"),
+    )
+    claim_category: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    fact_checker_explanation: Mapped[str | None] = mapped_column(Text, nullable=True)
     contradiction_notes: Mapped[str | None] = mapped_column(Text, nullable=True)
     confidence_score: Mapped[float] = mapped_column(Float, nullable=False)
     created_at: Mapped[datetime] = mapped_column(

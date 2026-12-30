@@ -22,6 +22,9 @@ export interface AgentExecution {
   errors?: string[] | null
   error_message?: string | null
   duration_ms?: number | null
+  retry_count?: number
+  tokens_used?: number
+  contribution_to_report?: string | null
   started_at?: string | null
   completed_at?: string | null
 }
@@ -85,6 +88,10 @@ export interface VerifiedClaimItem {
   source_url?: string | null
   supporting_passage?: string | null
   supporting_source_ids: string[]
+  contradicting_source_ids?: string[]
+  evidence_excerpts?: string[]
+  claim_category?: string | null
+  fact_checker_explanation?: string | null
   contradiction_notes?: string | null
   confidence_score: number
   created_at?: string | null
@@ -107,6 +114,7 @@ export interface ReportStructuredSections {
   background?: string
   methodology?: string
   findings?: string
+  evidence_based_analysis?: string
   data_analysis?: string
   comparative_analysis?: string
   contradictory_evidence?: string
@@ -128,6 +136,11 @@ export interface ReportCitation {
   domain: string
   source_category?: string | null
   credibility_score?: number | null
+  credibility_score_100?: number | null
+  credibility_tier?: string | null
+  published_date?: string | null
+  author?: string | null
+  organization?: string | null
   provider?: string | null
   supporting_passage?: string | null
 }
@@ -140,6 +153,14 @@ export interface QualityCriterionScore {
   rationale: string
 }
 
+export interface QualityGateMetricCheck {
+  metric: string
+  target: string
+  actual: string
+  passed: boolean
+  responsible_agent: string
+}
+
 export interface QualityEvaluation {
   overall_score: number
   quality_gate: string
@@ -148,6 +169,10 @@ export interface QualityEvaluation {
   hard_fail_reasons: string[]
   criteria_breakdown: QualityCriterionScore[]
   recommendations: string[]
+  engineering_gate_passed?: boolean
+  quality_gate_checks?: QualityGateMetricCheck[]
+  failed_criteria?: string[]
+  remediation_targets?: string[]
 }
 
 export interface GeneratedReport {

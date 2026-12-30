@@ -13,14 +13,15 @@ _DOCX_SECTION_ORDER = [
     ("background", "Background & Context"),
     ("methodology", "Methodology"),
     ("findings", "Detailed Findings"),
+    ("evidence_based_analysis", "Evidence-Based Analysis"),
     ("data_analysis", "Statistical & Data Analysis"),
     ("comparative_analysis", "Comparative Analysis"),
     ("contradictory_evidence", "Contradictory Evidence"),
     ("stakeholder_perspectives", "Stakeholder Perspectives"),
     ("opportunities", "Opportunities"),
     ("challenges", "Risks & Challenges"),
-    ("implications", "Strategic Implications"),
-    ("conclusion", "Key Conclusions"),
+    ("implications", "Future Implications"),
+    ("conclusion", "Final Conclusion & Confidence Assessment"),
     ("limitations", "Limitations"),
     ("research_gaps", "Identified Research Gaps"),
     ("appendix", "Appendix"),
@@ -72,7 +73,21 @@ def render_report_docx(project_title: str, report: GeneratedReport) -> bytes:
             title = str(item.get("title") or "Untitled Source")
             url = str(item.get("url") or "")
             domain = str(item.get("domain") or "")
-            line = f"[{idx}] {title}" + (f" ({domain})" if domain else "")
+            pub_date = str(item.get("published_date") or "")[:10]
+            score_100 = item.get("credibility_score_100")
+            tier = str(item.get("credibility_tier") or "")
+            if score_100 is None and item.get("credibility_score") is not None:
+                score_100 = int(round(float(item["credibility_score"]) * 100))
+
+            meta_parts = []
+            if domain:
+                meta_parts.append(domain)
+            if pub_date:
+                meta_parts.append(f"Published: {pub_date}")
+            if score_100 is not None:
+                meta_parts.append(f"Credibility: {score_100}/100" + (f" ({tier})" if tier else ""))
+
+            line = f"[{idx}] {title}" + (f" ({' | '.join(meta_parts)})" if meta_parts else "")
             if url:
                 line += f" — {url}"
             doc.add_paragraph(line)

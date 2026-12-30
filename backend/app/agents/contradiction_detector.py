@@ -33,6 +33,39 @@ async def contradiction_detector_node(state: ResearchState) -> ResearchState:
     if project_id:
         update_project_status(project_id, "analyzing")
 
+    if not sources and not verified_claims and not findings:
+        duration_ms = int((time.perf_counter() - start) * 1000)
+        err_msg = "No accepted sources available for cross-source contradiction detection."
+        trace = AgentTrace(
+            agent_name="Contradiction Detector",
+            assigned_task="Audit verified claims and findings for cross-source disagreements",
+            sources_retrieved=0,
+            findings_produced=0,
+            status="failed",
+            errors=[err_msg],
+            duration_ms=duration_ms,
+        ).model_dump()
+        if project_id:
+            log_agent_execution(
+                project_id=project_id,
+                agent_name="Contradiction Detector",
+                responsibility="Detect cross-source conflicts across dates, scopes, definitions, and evidence.",
+                status="failed",
+                tasks_completed=0,
+                duration_ms=duration_ms,
+                error_message=err_msg,
+                errors=[err_msg],
+                assigned_task=trace["assigned_task"],
+                sources_retrieved=0,
+                findings_produced=0,
+            )
+        return {
+            **state,
+            "contradictions": [],
+            "agent_traces": [*list(state.get("agent_traces") or []), trace],
+            "limitations": [*list(state.get("limitations") or []), err_msg],
+        }
+
     claims_text = "\n".join(
         f"- [{c.get('verdict') or c.get('verification_status', 'unknown')}] "
         f"{c.get('claim_text', '')} (url: {c.get('supporting_url', 'none')}, notes: {c.get('notes', '')})"

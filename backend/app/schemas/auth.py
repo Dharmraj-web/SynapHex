@@ -1,3 +1,5 @@
+from datetime import datetime
+
 from pydantic import BaseModel, ConfigDict, EmailStr, Field, field_validator
 
 
@@ -39,6 +41,14 @@ class UserResponse(BaseModel):
     id: str
     email: str
     full_name: str | None = None
+    avatar_url: str | None = None
+    role_title: str | None = None
+    organization: str | None = None
+    location: str | None = None
+    bio: str | None = None
+    website_url: str | None = None
+    avatar_updated_at: datetime | None = None
+    created_at: datetime | None = None
 
 
 class AuthResponse(BaseModel):
