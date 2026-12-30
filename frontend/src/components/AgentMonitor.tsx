@@ -115,11 +115,19 @@ const CANONICAL_AGENTS: CanonicalAgentDef[] = [
   },
   {
     key: 'report_writer',
-    aliases: ['report_writer', 'report writer', 'writer', 'quality evaluator'],
-    displayName: 'Report Writer & Quality Gate',
+    aliases: ['report_writer', 'report writer', 'writer'],
+    displayName: 'Report Writer',
     responsibility:
-      'Validates citations, compiles dynamic taxonomy sections, and runs the 8-criterion quality gate.',
+      'Validates citations and compiles structured 20-section taxonomy deliverables.',
     icon: FileText,
+  },
+  {
+    key: 'quality_evaluator',
+    aliases: ['quality evaluator', 'quality_evaluator'],
+    displayName: 'Quality Evaluator',
+    responsibility:
+      'Scores the report across 8 weighted criteria and enforces citation hard-fail gates.',
+    icon: ShieldCheck,
   },
 ]
 
@@ -142,15 +150,23 @@ function getStatusBadge(status: string) {
   ) {
     return {
       label: 'COMPLETED',
-      classes: 'border-[#0CA678]/25 bg-[#0CA678]/10 text-[#0CA678]',
+      classes: 'bg-[#00E5FF]/28 text-[#111827]',
       icon: CheckCircle2,
+      spin: false,
+    }
+  }
+  if (normalized === 'degraded' || normalized === 'warning') {
+    return {
+      label: 'DEGRADED',
+      classes: 'bg-[#FFD600]/65 text-[#111827]',
+      icon: AlertCircle,
       spin: false,
     }
   }
   if (normalized === 'failed' || normalized === 'error') {
     return {
       label: 'FAILED',
-      classes: 'border-[#FA5252]/25 bg-[#FA5252]/10 text-[#FA5252]',
+      classes: 'bg-[#FF2A85] text-white',
       icon: AlertCircle,
       spin: false,
     }
@@ -163,7 +179,7 @@ function getStatusBadge(status: string) {
   ) {
     return {
       label: 'RUNNING',
-      classes: 'border-[#3B5BDB]/25 bg-[#3B5BDB]/10 text-[#3B5BDB]',
+      classes: 'bg-[#5B21B6] text-white',
       icon: Loader2,
       spin: true,
     }
@@ -171,14 +187,14 @@ function getStatusBadge(status: string) {
   if (normalized === 'waiting' || normalized === 'pending' || normalized === 'queued') {
     return {
       label: 'WAITING',
-      classes: 'border-[#F59F00]/30 bg-[#F59F00]/12 text-[#B45309]',
+      classes: 'bg-[#FFD600]/45 text-[#111827]',
       icon: Radio,
       spin: false,
     }
   }
   return {
     label: 'WAITING',
-    classes: 'border-[#CBD5E1] bg-[#F8FAFC] text-[#4A5568]',
+    classes: 'bg-[#EDE9FE] text-[#4B5563]',
     icon: Sparkles,
     spin: false,
   }
@@ -217,6 +233,12 @@ export function AgentMonitor({
       return 'RUNNING'
     }
     if (projectStatus === 'reviewing' && agentDef.key === 'critical_reviewer') return 'RUNNING'
+    if (
+      (projectStatus === 'completed' || projectStatus === 'failed' || projectStatus === 'cancelled') &&
+      !execution
+    ) {
+      return 'WAITING'
+    }
     return 'WAITING'
   }
 
@@ -224,24 +246,24 @@ export function AgentMonitor({
     <section aria-label="Multi-agent monitor" className="space-y-4">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
-          <h2 className="text-lg font-bold text-[#1A202C]">
+          <h2 className="text-lg font-extrabold text-[#111827]">
             11-Role Multi-Agent Execution Monitor
           </h2>
-          <p className="mt-0.5 text-xs text-[#4A5568]">
+          <p className="mt-0.5 text-xs text-[#4B5563]">
             Live execution trace across planning, parallel discovery, source evaluation, verification, and quality gating.
           </p>
         </div>
 
         <span
-          className={`inline-flex items-center gap-2 rounded-full border px-3 py-1 font-mono text-xs font-medium ${
+          className={`clay-pill font-mono text-xs ${
             isConnected
-              ? 'border-[#0CA678]/25 bg-[#0CA678]/10 text-[#0CA678]'
-              : 'border-[#CBD5E1] bg-white/80 text-[#4A5568]'
+              ? 'bg-[#00E5FF] text-[#111827]'
+              : 'bg-white text-[#4B5563]'
           }`}
         >
           <span
-            className={`h-2 w-2 rounded-full ${
-              isConnected ? 'animate-pulse bg-[#0CA678]' : 'bg-[#94A3B8]'
+            className={`h-2.5 w-2.5 rounded-full ${
+              isConnected ? 'animate-pulse bg-[#5B21B6]' : 'bg-[#9CA3AF]'
             }`}
           />
           {isConnected ? 'SSE Stream Connected' : 'Stream Idle'}
@@ -260,21 +282,21 @@ export function AgentMonitor({
           return (
             <article
               key={agentDef.key}
-              className="clay-card flex flex-col justify-between p-5"
+              className="clay-card clay-interactive flex flex-col justify-between p-5"
             >
               <div>
                 <div className="mb-3 flex items-start justify-between gap-3">
                   <div className="flex items-center gap-2.5">
-                    <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-[#3B5BDB]/10 text-[#3B5BDB]">
-                      <Icon className="h-4 w-4" />
+                    <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-2xl bg-[#F3F0FF] text-[#5B21B6] shadow-[inset_3px_3px_6px_rgba(255,255,255,0.9)]">
+                      <Icon className="h-4.5 w-4.5" />
                     </div>
-                    <h3 className="text-sm font-bold text-[#1A202C]">
+                    <h3 className="text-sm font-extrabold text-[#111827]">
                       {agentDef.displayName}
                     </h3>
                   </div>
 
                   <span
-                    className={`inline-flex shrink-0 items-center gap-1 rounded-full border px-2.5 py-0.5 font-mono text-[10px] font-semibold ${badge.classes}`}
+                    className={`clay-pill shrink-0 !px-2.5 !py-1 font-mono text-[10px] ${badge.classes}`}
                   >
                     {BadgeIcon && (
                       <BadgeIcon
@@ -285,38 +307,60 @@ export function AgentMonitor({
                   </span>
                 </div>
 
-                <p className="text-xs leading-relaxed text-[#4A5568]">
+                <p className="text-xs leading-relaxed text-[#4B5563]">
                   {execution?.assigned_task || execution?.responsibility || agentDef.responsibility}
                 </p>
 
+                {execution?.contribution_to_report && (
+                  <p className="mt-2 text-[11px] font-medium leading-snug text-[#5B21B6]">
+                    {execution.contribution_to_report}
+                  </p>
+                )}
+
                 {execution?.error_message && (
-                  <div className="mt-3 rounded-xl border border-[#FA5252]/25 bg-[#FA5252]/10 px-3 py-2 text-[11px] leading-relaxed text-[#B91C1C]">
+                  <div className="mt-3 rounded-2xl bg-[#FF2A85]/12 px-3 py-2 text-[11px] font-semibold leading-relaxed text-[#9D174D]">
                     {execution.error_message}
                   </div>
                 )}
               </div>
 
-              <div className="mt-4 flex flex-wrap items-center justify-between gap-2 border-t border-[#E2E8F0]/80 pt-3 font-mono text-[11px] text-[#4A5568]">
+              <div className="mt-4 flex flex-wrap items-center justify-between gap-2 border-t border-[#EDE9FE] pt-3 font-mono text-[11px] text-[#4B5563]">
                 <span>
                   Tasks:{' '}
-                  <strong className="font-semibold text-[#1A202C]">
+                  <strong className="font-bold text-[#111827]">
                     {tasksCompleted}
                   </strong>
                 </span>
                 {execution?.sources_retrieved != null && (
                   <span>
                     Sources:{' '}
-                    <strong className="font-semibold text-[#1A202C]">
+                    <strong className="font-bold text-[#111827]">
                       {execution.sources_retrieved}
                     </strong>
                   </span>
                 )}
                 <span>
                   Duration:{' '}
-                  <strong className="font-semibold text-[#1A202C]">
+                  <strong className="font-bold text-[#111827]">
                     {formatDuration(execution?.duration_ms)}
                   </strong>
                 </span>
+                {(execution?.tokens_used ?? 0) > 0 && (
+                  <span>
+                    Tokens:{' '}
+                    <strong className="font-bold text-[#111827]">
+                      {execution?.tokens_used}
+                    </strong>
+                  </span>
+                )}
+                {(execution?.retry_count ?? 0) > 0 && (
+                  <span>
+                    Retries:{' '}
+                    <strong className="font-bold text-[#111827]">
+                      {execution?.retry_count}
+                    </strong>
+                  </span>
+                )}
               </div>
             </article>
           )

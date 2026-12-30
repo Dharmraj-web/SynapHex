@@ -3,6 +3,7 @@ from typing import Any
 
 from pydantic import BaseModel, Field
 
+from app.services.research.schemas import credibility_tier_for_score
 from app.services.research.url_utils import normalize_url
 
 _INLINE_CITATION_RE = re.compile(r"\[(\d+)\]")
@@ -65,6 +66,27 @@ class CitationValidator:
                 or passage_by_norm.get(norm, "")
                 or str(src.get("snippet") or "")
             )
+            cred_raw = (
+                cit.get("credibility_score")
+                if cit.get("credibility_score") is not None
+                else src.get("credibility_score")
+            )
+            cred_100 = cit.get("credibility_score_100") or src.get("credibility_score_100")
+            if cred_100 is None and cred_raw is not None:
+                cred_100 = int(round(float(cred_raw) * 100))
+            cred_tier = cit.get("credibility_tier") or src.get("credibility_tier")
+            if cred_tier is None and cred_100 is not None:
+                cred_tier = credibility_tier_for_score(float(cred_100))
+
+            pub_date = (
+                cit.get("published_date")
+                or cit.get("published_at")
+                or src.get("published_date")
+                or src.get("published_at")
+            )
+            if hasattr(pub_date, "isoformat"):
+                pub_date = pub_date.isoformat()
+
             validated.append(
                 {
                     "id": str(cit.get("id") or src.get("id") or f"src-{len(validated) + 1}"),
@@ -72,9 +94,12 @@ class CitationValidator:
                     "url": str(src.get("url") or raw_url),
                     "domain": str(cit.get("domain") or src.get("domain") or ""),
                     "source_category": cit.get("source_category") or src.get("source_category"),
-                    "credibility_score": cit.get("credibility_score")
-                    if cit.get("credibility_score") is not None
-                    else src.get("credibility_score"),
+                    "credibility_score": cred_raw,
+                    "credibility_score_100": cred_100,
+                    "credibility_tier": cred_tier,
+                    "published_date": str(pub_date) if pub_date else None,
+                    "author": cit.get("author") or src.get("author"),
+                    "organization": cit.get("organization") or src.get("organization") or src.get("publisher"),
                     "provider": cit.get("provider") or src.get("provider"),
                     "supporting_passage": supporting_passage[:400],
                 }
@@ -90,7 +115,6 @@ class CitationValidator:
             }
         )
 
-        # Check any raw inline URLs in text
         for raw_inline in _URL_RE.findall(combined_text):
             cleaned = raw_inline.rstrip(".,;:)")
             norm_inline = normalize_url(cleaned)

@@ -6,6 +6,7 @@ import {
   Download,
   ExternalLink,
   FileText,
+  FolderOpen,
   GitCompare,
   Loader2,
   MessageSquare,
@@ -14,7 +15,9 @@ import {
   ShieldCheck,
   X,
 } from 'lucide-react'
+import { ClayProgressRing } from '../components/ClayPrimitives'
 import { KnowledgeGraphView, type GraphEdge, type GraphNode } from '../components/KnowledgeGraphView'
+import { MarkdownRenderer } from '../components/MarkdownRenderer'
 import { API_BASE_URL, ApiError, TOKEN_STORAGE_KEY, apiRequest } from '../lib/api'
 import type { GeneratedReport, ReportCitation } from '../types/research'
 
@@ -26,6 +29,7 @@ const SECTION_CONFIG = [
   { key: 'background', title: 'Background & Context' },
   { key: 'methodology', title: 'Methodology' },
   { key: 'findings', title: 'Detailed Findings' },
+  { key: 'evidence_based_analysis', title: 'Evidence-Based Analysis' },
   { key: 'data_analysis', title: 'Statistical & Data Analysis' },
   { key: 'comparative_analysis', title: 'Comparative Analysis' },
   { key: 'contradictory_evidence', title: 'Contradictory Evidence' },
@@ -38,6 +42,12 @@ const SECTION_CONFIG = [
   { key: 'research_gaps', title: 'Research Gaps' },
   { key: 'appendix', title: 'Appendix' },
 ] as const
+
+interface PersistedConversationItem {
+  id: string
+  role: 'user' | 'assistant'
+  message: string
+}
 
 export function ReportPage() {
   const { id } = useParams<{ id: string }>()
@@ -58,6 +68,17 @@ export function ReportPage() {
   const [isAskingReport, setIsAskingReport] = useState(false)
 
   useEffect(() => {
+    if (!selectedCitation) return
+    const handleKey = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        setSelectedCitation(null)
+      }
+    }
+    window.addEventListener('keydown', handleKey)
+    return () => window.removeEventListener('keydown', handleKey)
+  }, [selectedCitation])
+
+  useEffect(() => {
     if (!id) {
       setIsNotFound(true)
       setIsLoading(false)
@@ -71,18 +92,30 @@ export function ReportPage() {
       setError(null)
 
       try {
-        const [data, kgData] = await Promise.all([
+        const [data, kgData, convData] = await Promise.all([
           apiRequest<GeneratedReport>(
             `/api/v1/projects/${encodeURIComponent(projectId)}/report`,
           ),
           apiRequest<{ nodes: GraphNode[]; edges: GraphEdge[] }>(
             `/api/v1/projects/${encodeURIComponent(projectId)}/knowledge-graph`,
           ).catch(() => ({ nodes: [], edges: [] })),
+          apiRequest<PersistedConversationItem[]>(
+            `/api/v1/projects/${encodeURIComponent(projectId)}/report/conversations`,
+          ).catch(() => []),
         ])
         if (!active) return
         setReport(data)
         setGraphNodes(kgData.nodes)
         setGraphEdges(kgData.edges)
+        if (Array.isArray(convData) && convData.length > 0) {
+          setQaHistory(
+            convData.map((c) => ({
+              id: c.id,
+              role: c.role === 'user' ? 'user' : 'assistant',
+              text: c.message,
+            })),
+          )
+        }
       } catch (err) {
         if (!active) return
         if (err instanceof ApiError && err.status === 404) {
@@ -182,9 +215,9 @@ export function ReportPage() {
   if (isLoading) {
     return (
       <div className="mx-auto max-w-4xl space-y-5 py-6" aria-label="Loading report">
-        <div className="clay-card h-36 animate-pulse bg-[#F8FAFC]" />
-        <div className="clay-card h-28 animate-pulse bg-[#F8FAFC]" />
-        <div className="clay-card h-48 animate-pulse bg-[#F8FAFC]" />
+        <div className="clay-card h-36 animate-pulse" />
+        <div className="clay-card h-28 animate-pulse" />
+        <div className="clay-card h-48 animate-pulse" />
       </div>
     )
   }
@@ -193,15 +226,15 @@ export function ReportPage() {
     return (
       <div className="mx-auto max-w-2xl py-12">
         <div className="clay-card p-8 text-center">
-          <div className="mx-auto mb-4 flex h-12 w-12 items-center justify-center rounded-2xl bg-[#F59F00]/15 text-[#B45309]">
+          <div className="mx-auto mb-4 flex h-14 w-14 items-center justify-center rounded-2xl bg-[#FFD600] text-[#111827] shadow-sm">
             <FileText className="h-6 w-6" />
           </div>
-          <h1 className="text-2xl font-bold text-[#1A202C]">
+          <h1 className="text-2xl font-extrabold text-[#111827]">
             Report Not Found
           </h1>
-          <p className="mt-2.5 text-sm leading-relaxed text-[#4A5568]">
+          <p className="mt-2.5 text-sm leading-relaxed text-[#4B5563]">
             No generated report exists yet for project{' '}
-            <code className="rounded bg-[#F1F5F9] px-1.5 py-0.5 text-xs">
+            <code className="rounded-lg bg-[#F3F0FF] px-2 py-0.5 text-xs font-bold text-[#5B21B6]">
               {id}
             </code>
             .
@@ -221,13 +254,13 @@ export function ReportPage() {
     return (
       <div className="mx-auto max-w-2xl py-12">
         <div className="clay-card p-8 text-center">
-          <div className="mx-auto mb-4 flex h-12 w-12 items-center justify-center rounded-2xl bg-[#FA5252]/12 text-[#FA5252]">
+          <div className="mx-auto mb-4 flex h-14 w-14 items-center justify-center rounded-2xl bg-[#FF2A85]/15 text-[#D91468]">
             <AlertCircle className="h-6 w-6" />
           </div>
-          <h1 className="text-2xl font-bold text-[#1A202C]">
+          <h1 className="text-2xl font-extrabold text-[#111827]">
             Unable to Load Report
           </h1>
-          <p className="mt-2.5 text-sm leading-relaxed text-[#4A5568]">
+          <p className="mt-2.5 text-sm leading-relaxed text-[#4B5563]">
             {error ||
               'Unable to reach Synaphex backend API. Start the FastAPI server to view reports.'}
           </p>
@@ -244,6 +277,13 @@ export function ReportPage() {
 
   const quality = report.quality_evaluation
 
+  const handleCitationBadgeClick = (citationNumber: number) => {
+    const target = report.citations[citationNumber - 1]
+    if (target) {
+      setSelectedCitation(target)
+    }
+  }
+
   return (
     <div className="mx-auto max-w-4xl space-y-6">
       {/* Header */}
@@ -253,20 +293,20 @@ export function ReportPage() {
             <div className="flex flex-wrap items-center gap-2.5">
               <Link
                 to="/dashboard"
-                className="inline-flex items-center gap-1.5 text-xs font-semibold text-[#4A5568] hover:text-[#3B5BDB]"
+                className="clay-pill bg-[#F3F0FF] text-xs text-[#5B21B6] hover:bg-[#EDE9FE]"
               >
                 <ArrowLeft className="h-3.5 w-3.5" />
                 Dashboard
               </Link>
-              <span className="rounded-full border border-[#3B5BDB]/20 bg-[#3B5BDB]/10 px-2.5 py-0.5 font-mono text-xs font-semibold text-[#3B5BDB]">
+              <span className="clay-pill bg-[#00E5FF]/35 font-mono text-xs text-[#111827]">
                 Version {report.version}
               </span>
-              <span className="font-mono text-xs text-[#4A5568]">
+              <span className="font-mono text-xs font-semibold text-[#4B5563]">
                 {new Date(report.created_at).toLocaleDateString()}
               </span>
             </div>
 
-            <h1 className="mt-3 text-2xl font-bold text-[#1A202C] sm:text-3xl">
+            <h1 className="mt-3 text-2xl font-extrabold text-[#111827] sm:text-3xl">
               {report.title || 'Synaphex Research Report'}
             </h1>
           </div>
@@ -318,9 +358,9 @@ export function ReportPage() {
         {exportError && (
           <div
             role="alert"
-            className="mt-4 flex items-start gap-2.5 rounded-2xl border border-[#FA5252]/30 bg-[#FA5252]/10 px-4 py-3 text-xs text-[#B91C1C]"
+            className="mt-4 flex items-start gap-2.5 rounded-2xl bg-[#FF2A85]/12 px-4 py-3 text-xs font-semibold text-[#9D174D]"
           >
-            <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-[#FA5252]" />
+            <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-[#D91468]" />
             <span>{exportError}</span>
           </div>
         )}
@@ -328,41 +368,75 @@ export function ReportPage() {
 
       {/* Quality Gate Breakdown */}
       {quality && (
-        <section className="glass-panel p-6">
-          <div className="flex flex-wrap items-center justify-between gap-3">
-            <div className="flex items-center gap-2.5">
-              <ShieldCheck className="h-5 w-5 text-[#0CA678]" />
+        <section className="clay-hero p-6 sm:p-7">
+          <div className="flex flex-wrap items-center justify-between gap-4">
+            <div className="flex items-center gap-3.5">
+              <ClayProgressRing
+                percent={quality.overall_score}
+                size={84}
+                strokeWidth={9}
+                label={`${quality.overall_score.toFixed(0)}`}
+                sublabel="/100"
+              />
               <div>
-                <p className="font-mono text-xs font-semibold uppercase tracking-wide text-[#3B5BDB]">
+                <p className="font-mono text-xs font-bold uppercase tracking-wider text-white/80">
                   Quality Evaluation Gate
                 </p>
-                <p className="text-sm font-bold text-[#1A202C]">
+                <p className="mt-1 text-lg font-extrabold text-white">
                   {quality.quality_gate} — {quality.overall_score.toFixed(1)} / 100
                 </p>
               </div>
             </div>
             <span
-              className={`rounded-full px-3 py-1 font-mono text-xs font-semibold ${
+              className={`clay-pill font-mono text-xs ${
                 quality.passed
-                  ? 'bg-[#0CA678]/15 text-[#0CA678]'
-                  : 'bg-[#F59F00]/15 text-[#B45309]'
+                  ? 'bg-[#00E5FF] text-[#111827]'
+                  : 'bg-[#FFD600] text-[#111827]'
               }`}
             >
+              <ShieldCheck className="h-3.5 w-3.5" />
               {quality.passed ? 'Gate Passed' : 'Review Recommended'}
             </span>
           </div>
 
-          <div className="mt-4 grid gap-2.5 sm:grid-cols-2 lg:grid-cols-4">
+          {quality.quality_gate_checks && quality.quality_gate_checks.length > 0 && (
+            <div className="mt-4 grid gap-2 sm:grid-cols-2 lg:grid-cols-4">
+              {quality.quality_gate_checks.map((chk) => (
+                <div
+                  key={chk.metric}
+                  className={`rounded-2xl px-3 py-2 font-mono text-[11px] ${
+                    chk.passed
+                      ? 'bg-[#00E5FF]/25 text-white'
+                      : 'bg-[#FF2A85]/35 text-white'
+                  }`}
+                >
+                  <div className="flex items-center justify-between font-bold">
+                    <span>{chk.metric}</span>
+                    <span>{chk.passed ? 'PASS' : 'UNMET'}</span>
+                  </div>
+                  <p className="mt-0.5 text-[10px] text-white/85">
+                    Actual: {chk.actual} · Target: {chk.target}
+                  </p>
+                </div>
+              ))}
+            </div>
+          )}
+
+          <div className="mt-5 grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
             {quality.criteria_breakdown.map((item) => (
               <div
                 key={item.criterion}
-                className="rounded-xl border border-white/80 bg-white/80 p-3"
+                className="rounded-2xl bg-white/15 p-3.5 backdrop-blur-xs shadow-[inset_2px_2px_6px_rgba(255,255,255,0.25)]"
               >
                 <div className="flex items-center justify-between font-mono text-[11px]">
-                  <span className="font-semibold text-[#1A202C]">{item.criterion}</span>
-                  <span className="text-[#3B5BDB]">{item.score.toFixed(0)}%</span>
+                  <span className="font-bold text-white">{item.criterion}</span>
+                  <span className="rounded-full bg-white/25 px-2 py-0.5 font-extrabold text-white">
+                    {item.score.toFixed(0)}%
+                  </span>
                 </div>
-                <p className="mt-1 text-[11px] text-[#4A5568]">{item.rationale}</p>
+                <p className="mt-1.5 text-[11px] leading-snug text-white/85">
+                  {item.rationale}
+                </p>
               </div>
             ))}
           </div>
@@ -371,12 +445,15 @@ export function ReportPage() {
 
       {/* Executive Summary */}
       <section className="clay-card p-6 sm:p-7">
-        <p className="font-mono text-xs font-semibold uppercase tracking-wider text-[#3B5BDB]">
+        <span className="clay-pill bg-[#EDE9FE] font-mono text-[11px] uppercase tracking-wider text-[#5B21B6]">
           Executive Summary
-        </p>
-        <p className="mt-3 whitespace-pre-line text-sm leading-relaxed text-[#1A202C]">
-          {report.executive_summary}
-        </p>
+        </span>
+        <div className="mt-4 text-[#111827]">
+          <MarkdownRenderer
+            content={report.executive_summary}
+            onCitationClick={handleCitationBadgeClick}
+          />
+        </div>
       </section>
 
       {/* Dynamic 20-Section Taxonomy */}
@@ -385,79 +462,106 @@ export function ReportPage() {
         if (!content) return null
         return (
           <section key={key} className="clay-card p-6 sm:p-7">
-            <h2 className="text-lg font-bold text-[#1A202C]">{title}</h2>
-            <p className="mt-3 whitespace-pre-line text-sm leading-relaxed text-[#4A5568]">
-              {content}
-            </p>
+            <h2 className="text-lg font-extrabold text-[#111827]">{title}</h2>
+            <div className="mt-3 text-[#4B5563]">
+              <MarkdownRenderer
+                content={content}
+                onCitationClick={handleCitationBadgeClick}
+              />
+            </div>
           </section>
         )
       })}
 
       {/* Clickable Interactive Citations */}
       <section className="clay-card p-6 sm:p-7">
-        <h2 className="text-lg font-bold text-[#1A202C]">
+        <h2 className="text-lg font-extrabold text-[#111827]">
           References &amp; Supporting Passages
         </h2>
         {report.citations.length === 0 ? (
-          <p className="mt-3 text-sm text-[#4A5568]">
+          <p className="mt-3 text-sm text-[#4B5563]">
             No external citations attached to this report version.
           </p>
         ) : (
           <ol className="mt-4 space-y-3">
-            {report.citations.map((citation, index) => (
-              <li
-                key={citation.id}
-                className="flex flex-col justify-between gap-2 rounded-2xl border border-[#E2E8F0] bg-[#F8FAFC] p-4 sm:flex-row sm:items-center"
-              >
-                <div className="min-w-0 flex-1">
-                  <div className="flex flex-wrap items-center gap-2">
-                    <span className="font-mono text-xs font-semibold text-[#3B5BDB]">
-                      [{index + 1}] {citation.domain}
-                    </span>
-                    {citation.source_category && (
-                      <span className="rounded-full border border-[#CBD5E1] bg-white px-2 py-0.5 font-mono text-[10px] uppercase text-[#4A5568]">
-                        {citation.source_category}
+            {report.citations.map((citation, index) => {
+              const isInternalDoc = citation.url.startsWith('doc://')
+              return (
+                <li
+                  key={citation.id}
+                  className="flex flex-col justify-between gap-3 rounded-3xl bg-[#F8F7FF] p-4 shadow-[inset_3px_3px_7px_rgba(255,255,255,0.9),inset_-3px_-3px_8px_rgba(91,33,182,0.06)] sm:flex-row sm:items-center"
+                >
+                  <div className="min-w-0 flex-1">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="font-mono text-xs font-bold text-[#5B21B6]">
+                        [{index + 1}] {citation.domain}
                       </span>
-                    )}
-                    {citation.credibility_score != null && (
-                      <span className="rounded-full bg-[#0CA678]/12 px-2 py-0.5 font-mono text-[10px] font-semibold text-[#0CA678]">
-                        Credibility {(citation.credibility_score * 100).toFixed(0)}%
-                      </span>
+                      {citation.source_category && (
+                        <span className="rounded-full bg-white px-2.5 py-0.5 font-mono text-[10px] font-bold uppercase text-[#4B5563]">
+                          {citation.source_category}
+                        </span>
+                      )}
+                      {(citation.credibility_score_100 != null || citation.credibility_score != null) && (
+                        <span className="clay-pill !py-0.5 !px-2.5 bg-[#00E5FF]/35 font-mono text-[10px] text-[#111827]">
+                          Credibility{' '}
+                          {citation.credibility_score_100 != null
+                            ? `${citation.credibility_score_100}/100`
+                            : `${(citation.credibility_score! * 100).toFixed(0)}/100`}
+                          {citation.credibility_tier ? ` (${citation.credibility_tier})` : ''}
+                        </span>
+                      )}
+                      {citation.published_date && (
+                        <span className="font-mono text-[10px] text-[#4B5563]">
+                          {citation.published_date.slice(0, 10)}
+                        </span>
+                      )}
+                    </div>
+                    <p className="mt-1 truncate text-sm font-bold text-[#111827]">
+                      {citation.title}
+                    </p>
+                  </div>
+                  <div className="flex shrink-0 items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setSelectedCitation(citation)}
+                      className="clay-button-secondary !py-1.5 !px-3.5 text-xs"
+                    >
+                      Inspect Evidence
+                    </button>
+                    {isInternalDoc ? (
+                      <Link
+                        to="/documents"
+                        className="clay-button-secondary !py-1.5 !px-3.5 text-xs"
+                      >
+                        <FolderOpen className="h-3.5 w-3.5" />
+                        Open Library
+                      </Link>
+                    ) : (
+                      <a
+                        href={citation.url}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="clay-button-secondary !py-1.5 !px-3.5 text-xs"
+                      >
+                        Open Source
+                        <ExternalLink className="h-3.5 w-3.5" />
+                      </a>
                     )}
                   </div>
-                  <p className="mt-0.5 truncate text-sm font-medium text-[#1A202C]">
-                    {citation.title}
-                  </p>
-                </div>
-                <div className="flex shrink-0 items-center gap-2">
-                  <button
-                    type="button"
-                    onClick={() => setSelectedCitation(citation)}
-                    className="clay-button-secondary !py-1.5 !px-3 text-xs"
-                  >
-                    Inspect Evidence
-                  </button>
-                  <a
-                    href={citation.url}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className="clay-button-secondary !py-1.5 !px-3 text-xs"
-                  >
-                    Open Source
-                    <ExternalLink className="h-3.5 w-3.5" />
-                  </a>
-                </div>
-              </li>
-            ))}
+                </li>
+              )
+            })}
           </ol>
         )}
       </section>
 
       {/* Knowledge Graph View */}
       <section className="clay-card p-6 sm:p-7">
-        <div className="mb-4 flex items-center gap-2">
-          <Network className="h-5 w-5 text-[#3B5BDB]" />
-          <h2 className="text-lg font-bold text-[#1A202C]">
+        <div className="mb-4 flex items-center gap-2.5">
+          <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-[#C4B5FD] text-[#111827]">
+            <Network className="h-4.5 w-4.5" />
+          </div>
+          <h2 className="text-lg font-extrabold text-[#111827]">
             Research Knowledge Graph
           </h2>
         </div>
@@ -465,14 +569,16 @@ export function ReportPage() {
       </section>
 
       {/* Interactive Report Q&A */}
-      <section className="glass-panel p-6 sm:p-7">
-        <div className="mb-3 flex items-center gap-2">
-          <MessageSquare className="h-5 w-5 text-[#3B5BDB]" />
-          <h2 className="text-lg font-bold text-[#1A202C]">
+      <section className="clay-card p-6 sm:p-7">
+        <div className="mb-2 flex items-center gap-2.5">
+          <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-[#00E5FF] text-[#111827]">
+            <MessageSquare className="h-4.5 w-4.5" />
+          </div>
+          <h2 className="text-lg font-extrabold text-[#111827]">
             Interactive Report Q&amp;A
           </h2>
         </div>
-        <p className="text-xs text-[#4A5568]">
+        <p className="text-xs text-[#4B5563]">
           Ask follow-up questions grounded strictly in this report and its verified claims.
         </p>
 
@@ -481,13 +587,21 @@ export function ReportPage() {
             {qaHistory.map((item) => (
               <div
                 key={item.id}
-                className={`rounded-2xl p-3 text-xs leading-relaxed ${
+                className={`rounded-3xl p-4 text-xs leading-relaxed ${
                   item.role === 'user'
-                    ? 'ml-8 bg-[#3B5BDB] text-white'
-                    : 'mr-8 border border-[#E2E8F0] bg-white text-[#1A202C]'
+                    ? 'ml-8 bg-gradient-to-br from-[#5B21B6] to-[#6D28D9] text-white shadow-md'
+                    : 'mr-8 bg-[#F8F7FF] text-[#111827] shadow-[inset_3px_3px_6px_rgba(255,255,255,0.9),inset_-3px_-3px_6px_rgba(91,33,182,0.06)]'
                 }`}
               >
-                {item.text}
+                {item.role === 'assistant' ? (
+                  <MarkdownRenderer
+                    content={item.text}
+                    className="!text-xs !space-y-1.5 text-[#111827]"
+                    onCitationClick={handleCitationBadgeClick}
+                  />
+                ) : (
+                  item.text
+                )}
               </div>
             ))}
           </div>
@@ -499,12 +613,12 @@ export function ReportPage() {
             value={qaQuestion}
             onChange={(e) => setQaQuestion(e.target.value)}
             placeholder="Ask a follow-up question about this report..."
-            className="flex-1 rounded-xl border border-[#CBD5E1] bg-white px-3.5 py-2.5 text-xs text-[#1A202C] focus:border-[#4C6EF5] focus:outline-none"
+            className="clay-input flex-1 px-4 py-2.5 text-xs placeholder:text-[#9CA3AF]"
           />
           <button
             type="submit"
             disabled={isAskingReport || !qaQuestion.trim()}
-            className="clay-button-primary !py-2 !px-4 text-xs disabled:opacity-60"
+            className="clay-button-primary !py-2.5 !px-5 text-xs disabled:opacity-60"
           >
             {isAskingReport ? (
               <Loader2 className="h-3.5 w-3.5 animate-spin" />
@@ -522,15 +636,19 @@ export function ReportPage() {
           role="dialog"
           aria-modal="true"
           aria-label="Citation supporting evidence"
-          className="fixed inset-0 z-50 flex items-center justify-center bg-[#1A202C]/40 p-4 backdrop-blur-xs"
+          onClick={() => setSelectedCitation(null)}
+          className="fixed inset-0 z-50 flex items-center justify-center bg-[#111827]/45 p-4 backdrop-blur-xs"
         >
-          <div className="clay-card w-full max-w-lg p-6">
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="clay-card w-full max-w-lg p-6 sm:p-7"
+          >
             <div className="flex items-start justify-between gap-3">
               <div>
-                <p className="font-mono text-xs font-semibold text-[#3B5BDB]">
+                <p className="font-mono text-xs font-bold text-[#5B21B6]">
                   {selectedCitation.domain} · {selectedCitation.provider || 'web'}
                 </p>
-                <h3 className="mt-1 text-base font-bold text-[#1A202C]">
+                <h3 className="mt-1 text-base font-extrabold text-[#111827]">
                   {selectedCitation.title}
                 </h3>
               </div>
@@ -538,30 +656,40 @@ export function ReportPage() {
                 type="button"
                 aria-label="Close citation inspector"
                 onClick={() => setSelectedCitation(null)}
-                className="rounded-xl p-1.5 text-[#4A5568] hover:bg-[#F1F5F9]"
+                className="clay-button-secondary !h-9 !w-9 !p-0"
               >
                 <X className="h-4 w-4" />
               </button>
             </div>
-            <div className="mt-4 rounded-2xl border border-[#E2E8F0] bg-[#F8FAFC] p-4">
-              <p className="font-mono text-[10px] font-semibold uppercase text-[#4A5568]">
+            <div className="mt-4 rounded-3xl bg-[#F3F0FF]/80 p-4 shadow-[inset_3px_3px_6px_rgba(91,33,182,0.06)]">
+              <p className="font-mono text-[10px] font-bold uppercase text-[#5B21B6]">
                 Supporting Passage
               </p>
-              <p className="mt-1.5 text-xs leading-relaxed text-[#1A202C]">
+              <p className="mt-1.5 text-xs leading-relaxed text-[#111827]">
                 {selectedCitation.supporting_passage ||
                   'No excerpt recorded; open the original source link below to inspect full text.'}
               </p>
             </div>
-            <div className="mt-4 flex justify-end gap-2">
-              <a
-                href={selectedCitation.url}
-                target="_blank"
-                rel="noopener noreferrer"
-                className="clay-button-primary !py-2 !px-3.5 text-xs"
-              >
-                Open Source URL
-                <ExternalLink className="h-3.5 w-3.5" />
-              </a>
+            <div className="mt-5 flex justify-end gap-2">
+              {selectedCitation.url.startsWith('doc://') ? (
+                <Link
+                  to="/documents"
+                  className="clay-button-primary !py-2 !px-4 text-xs"
+                >
+                  <FolderOpen className="h-3.5 w-3.5" />
+                  Open Document Library
+                </Link>
+              ) : (
+                <a
+                  href={selectedCitation.url}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="clay-button-primary !py-2 !px-4 text-xs"
+                >
+                  Open Source URL
+                  <ExternalLink className="h-3.5 w-3.5" />
+                </a>
+              )}
             </div>
           </div>
         </div>

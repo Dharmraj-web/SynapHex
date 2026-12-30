@@ -1,19 +1,23 @@
 import {
-  createContext,
   useCallback,
-  useContext,
   useEffect,
   useMemo,
   useState,
   type ReactNode,
 } from 'react'
-import { ApiError, TOKEN_STORAGE_KEY, apiRequest } from '../lib/api'
+import {
+  ApiError,
+  TOKEN_STORAGE_KEY,
+  apiRequest,
+  registerUnauthorizedHandler,
+} from '../lib/api'
+import {
+  AuthContext,
+  type AuthContextValue,
+  type AuthUser,
+} from './auth-context'
 
-export interface AuthUser {
-  id: string
-  email: string
-  full_name?: string
-}
+const USER_CACHE_STORAGE_KEY = 'synaphex_user_cache'
 
 interface AuthResponse {
   access_token?: string
@@ -22,43 +26,63 @@ interface AuthResponse {
   user?: AuthUser
 }
 
-interface AuthContextValue {
-  user: AuthUser | null
-  token: string | null
-  isLoading: boolean
-  isAuthenticated: boolean
-  login: (email: string, password: string) => Promise<void>
-  register: (fullName: string, email: string, password: string) => Promise<void>
-  logout: () => void
+function readCachedUser(): AuthUser | null {
+  try {
+    const raw = localStorage.getItem(USER_CACHE_STORAGE_KEY)
+    if (!raw) return null
+    const parsed = JSON.parse(raw) as AuthUser
+    if (parsed && typeof parsed.email === 'string') {
+      return parsed
+    }
+  } catch {
+    // Ignore corrupted cache
+  }
+  return null
 }
 
-const AuthContext = createContext<AuthContextValue | undefined>(undefined)
+function writeCachedUser(nextUser: AuthUser | null): void {
+  try {
+    if (nextUser) {
+      localStorage.setItem(USER_CACHE_STORAGE_KEY, JSON.stringify(nextUser))
+    } else {
+      localStorage.removeItem(USER_CACHE_STORAGE_KEY)
+    }
+  } catch {
+    // Ignore storage quota errors
+  }
+}
 
 export function AuthProvider({ children }: { children: ReactNode }) {
   const [token, setToken] = useState<string | null>(() =>
     localStorage.getItem(TOKEN_STORAGE_KEY),
   )
-  const [user, setUser] = useState<AuthUser | null>(null)
-  const [isLoading, setIsLoading] = useState<boolean>(() =>
-    Boolean(localStorage.getItem(TOKEN_STORAGE_KEY)),
-  )
+  const [user, setUser] = useState<AuthUser | null>(() => {
+    const hasToken = Boolean(localStorage.getItem(TOKEN_STORAGE_KEY))
+    return hasToken ? readCachedUser() : null
+  })
+  // Never block initial paint on network when no token OR when cached user profile is present
+  const [isLoading, setIsLoading] = useState<boolean>(() => {
+    const hasToken = Boolean(localStorage.getItem(TOKEN_STORAGE_KEY))
+    if (!hasToken) return false
+    return readCachedUser() === null
+  })
 
   const clearSession = useCallback(() => {
     localStorage.removeItem(TOKEN_STORAGE_KEY)
+    writeCachedUser(null)
     setToken(null)
     setUser(null)
   }, [])
 
   useEffect(() => {
+    return registerUnauthorizedHandler(clearSession)
+  }, [clearSession])
+
+  useEffect(() => {
     let active = true
 
-    async function hydrateSession() {
+    async function revalidateSession() {
       if (!token) {
-        if (active) setIsLoading(false)
-        return
-      }
-
-      if (user) {
         if (active) setIsLoading(false)
         return
       }
@@ -67,6 +91,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         const profile = await apiRequest<AuthUser>('/api/v1/auth/me')
         if (active) {
           setUser(profile)
+          writeCachedUser(profile)
         }
       } catch (err) {
         if (active && err instanceof ApiError && err.status === 401) {
@@ -79,12 +104,12 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       }
     }
 
-    void hydrateSession()
+    void revalidateSession()
 
     return () => {
       active = false
     }
-  }, [token, user, clearSession])
+  }, [token, clearSession])
 
   const applyAuthResponse = useCallback(
     async (data: AuthResponse, fallbackEmail: string, fallbackName?: string) => {
@@ -100,18 +125,22 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
       if (data.user) {
         setUser(data.user)
+        writeCachedUser(data.user)
         return
       }
 
       try {
         const profile = await apiRequest<AuthUser>('/api/v1/auth/me')
         setUser(profile)
+        writeCachedUser(profile)
       } catch {
-        setUser({
+        const fallbackUser: AuthUser = {
           id: '',
           email: fallbackEmail,
           full_name: fallbackName,
-        })
+        }
+        setUser(fallbackUser)
+        writeCachedUser(fallbackUser)
       }
     },
     [],
@@ -153,6 +182,26 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     clearSession()
   }, [clearSession])
 
+  const updateUser = useCallback((patch: Partial<AuthUser>) => {
+    setUser((prev) => {
+      if (!prev) return prev
+      const next: AuthUser = { ...prev, ...patch }
+      writeCachedUser(next)
+      return next
+    })
+  }, [])
+
+  const refreshUser = useCallback(async () => {
+    if (!token) return
+    try {
+      const profile = await apiRequest<AuthUser>('/api/v1/auth/me')
+      setUser(profile)
+      writeCachedUser(profile)
+    } catch {
+      // Ignore transient refresh failure
+    }
+  }, [token])
+
   const value = useMemo<AuthContextValue>(
     () => ({
       user,
@@ -162,17 +211,11 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       login,
       register,
       logout,
+      updateUser,
+      refreshUser,
     }),
-    [user, token, isLoading, login, register, logout],
+    [user, token, isLoading, login, register, logout, updateUser, refreshUser],
   )
 
   return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>
-}
-
-export function useAuth(): AuthContextValue {
-  const ctx = useContext(AuthContext)
-  if (!ctx) {
-    throw new Error('useAuth must be used within an AuthProvider')
-  }
-  return ctx
 }

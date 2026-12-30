@@ -9,8 +9,9 @@ import httpx
 
 from app.core.cache import TTLCache
 from app.core.config import settings
+from app.services.research.query_utils import sanitize_search_query
 from app.services.research.schemas import DiscoveredSource, SourceCategory
-from app.services.research.url_utils import extract_domain, normalize_url
+from app.services.research.url_utils import extract_domain, normalize_url, resolve_search_url
 from app.services.research.web_search import SearchResultItem, WebResearchEngine
 
 _DISCOVERY_CACHE: TTLCache[list[DiscoveredSource]] = TTLCache(max_entries=256, ttl_seconds=300.0)
@@ -69,6 +70,30 @@ _ACADEMIC_QUERY_KEYWORDS = frozenset(
         "battery",
         "photonics",
         "climate model",
+        "software",
+        "developer",
+        "developers",
+        "coding",
+        "programming",
+        "productivity",
+        "economics",
+        "economic",
+        "evidence",
+        "experiment",
+        "experiments",
+        "survey",
+        "surveys",
+        "evaluation",
+        "metrics",
+        "debugging",
+        "maintenance",
+        "employment",
+        "labor",
+        "adoption",
+        "randomized",
+        "controlled",
+        "review",
+        "impact",
     }
 )
 
@@ -125,7 +150,7 @@ def classify_source_category(
 ) -> SourceCategory:
     """Classify a retrieved URL/provider into a standardized SourceCategory."""
     prov = provider.strip().lower()
-    if prov in {"arxiv", "semantic_scholar", "pubmed", "crossref"}:
+    if prov in {"arxiv", "semantic_scholar", "pubmed", "crossref", "openalex"}:
         return "academic"
 
     domain = extract_domain(url)
@@ -214,6 +239,7 @@ def classify_source_category(
     if (
         domain.startswith("research.")
         or "/research/" in lowered_url
+        or "/engineering/" in lowered_url
         or any(
             token in domain
             for token in (
@@ -230,6 +256,15 @@ def classify_source_category(
                 "forrester.com",
                 "statista.com",
                 "ourworldindata.org",
+                "dora.dev",
+                "stackoverflow.blog",
+                "github.blog",
+                "research.google",
+                "deepmind.google",
+                "anthropic.com",
+                "openai.com",
+                "ai.meta.com",
+                "microsoft.com",
             )
         )
     ):
@@ -289,6 +324,8 @@ class SourceDiscoveryEngine:
     EXA_SEARCH_URL = "https://api.exa.ai/search"
     ARXIV_API_URL = "https://export.arxiv.org/api/query"
     SEMANTIC_SCHOLAR_URL = "https://api.semanticscholar.org/graph/v1/paper/search"
+    CROSSREF_API_URL = "https://api.crossref.org/works"
+    OPENALEX_API_URL = "https://api.openalex.org/works"
 
     def __init__(
         self,
@@ -315,6 +352,13 @@ class SourceDiscoveryEngine:
             settings.EXA_API_KEY if exa_api_key is None else exa_api_key
         ).strip()
         self._external_client = http_client
+        self._s2_lock = asyncio.Lock()
+        self._last_s2_ts = 0.0
+        self.last_diagnostics: dict[str, Any] = {
+            "provider_errors": [],
+            "providers_succeeded": [],
+            "total_candidates": 0,
+        }
 
     async def discover(
         self,
@@ -325,9 +369,18 @@ class SourceDiscoveryEngine:
         use_cache: bool = True,
     ) -> list[DiscoveredSource]:
         """Query configured web/news and academic providers and normalize results."""
-        cleaned_query = query.strip()
+        cleaned_query = sanitize_search_query(query.strip(), max_words=12) or query.strip()
         if not cleaned_query or max_results_per_provider <= 0:
             return []
+
+        provider_errors: list[str] = []
+        providers_succeeded: list[str] = []
+        self.last_diagnostics = {
+            "query": cleaned_query,
+            "provider_errors": provider_errors,
+            "providers_succeeded": providers_succeeded,
+            "total_candidates": 0,
+        }
 
         use_academic = (
             is_academic_query(cleaned_query)
@@ -344,6 +397,7 @@ class SourceDiscoveryEngine:
             if cached is not None:
                 return [item.model_copy(update={"sub_question": sub_question}) for item in cached]
 
+        provider_names: list[str] = ["web"]
         tasks: list[Any] = [
             self._discover_web_sources(
                 cleaned_query,
@@ -352,6 +406,7 @@ class SourceDiscoveryEngine:
             )
         ]
         if use_academic:
+            provider_names.extend(["arxiv", "semantic_scholar", "openalex", "crossref"])
             tasks.append(
                 self.search_arxiv(
                     cleaned_query,
@@ -366,14 +421,43 @@ class SourceDiscoveryEngine:
                     sub_question=sub_question,
                 )
             )
+            tasks.append(
+                self.search_openalex(
+                    cleaned_query,
+                    max_results=min(4, max_results_per_provider),
+                    sub_question=sub_question,
+                )
+            )
+            tasks.append(
+                self.search_crossref(
+                    cleaned_query,
+                    max_results=min(4, max_results_per_provider),
+                    sub_question=sub_question,
+                )
+            )
+        elif include_academic is None and not (self._tavily_api_key or self._exa_api_key):
+            # Even when paid web APIs are unconfigured, enrich general queries with OpenAlex scholarly works
+            provider_names.append("openalex")
+            tasks.append(
+                self.search_openalex(
+                    cleaned_query,
+                    max_results=min(3, max_results_per_provider),
+                    sub_question=sub_question,
+                )
+            )
 
         batches = await asyncio.gather(*tasks, return_exceptions=True)
         discovered: list[DiscoveredSource] = []
-        for batch in batches:
+        for pname, batch in zip(provider_names, batches):
             if isinstance(batch, Exception):
-                logger.warning("Discovery provider failed: %s", batch)
+                err_txt = f"{pname}: {batch}"
+                provider_errors.append(err_txt)
+                logger.warning("Discovery provider failed (%s)", err_txt)
                 continue
+            if batch:
+                providers_succeeded.append(pname)
             discovered.extend(batch)
+        self.last_diagnostics["total_candidates"] = len(discovered)
         if discovered and use_cache and self._web_engine is None and self._external_client is None:
             _DISCOVERY_CACHE.set(cache_key, list(discovered))
         return discovered
@@ -435,10 +519,10 @@ class SourceDiscoveryEngine:
 
         normalized: list[DiscoveredSource] = []
         for item in items:
-            url = str(item.url or "").strip()
+            url = resolve_search_url(str(item.url or "").strip())
             if not url:
                 continue
-            canonical = item.normalized_url or normalize_url(url)
+            canonical = normalize_url(url)
             if not canonical:
                 continue
             domain = item.domain or extract_domain(url)
@@ -512,6 +596,10 @@ class SourceDiscoveryEngine:
                         url,
                         self._max_retries,
                     )
+                    if isinstance(self.last_diagnostics.get("provider_errors"), list):
+                        self.last_diagnostics["provider_errors"].append(
+                            f"HTTP {response.status_code} from {url}"
+                        )
                     return None
 
                 response.raise_for_status()
@@ -527,6 +615,10 @@ class SourceDiscoveryEngine:
 
         if last_exc is not None:
             logger.warning("Request to %s failed: %s", url, last_exc)
+            if isinstance(self.last_diagnostics.get("provider_errors"), list):
+                self.last_diagnostics["provider_errors"].append(
+                    f"{url}: {type(last_exc).__name__}: {last_exc}"
+                )
         return None
 
     def _compute_retry_delay(self, response: httpx.Response, attempt: int) -> float:
@@ -577,7 +669,7 @@ class SourceDiscoveryEngine:
         for entry in raw_results:
             if not isinstance(entry, dict):
                 continue
-            url = str(entry.get("url") or "").strip()
+            url = resolve_search_url(str(entry.get("url") or "").strip())
             canonical = normalize_url(url)
             if not url or not canonical:
                 continue
@@ -644,7 +736,7 @@ class SourceDiscoveryEngine:
         for entry in raw_results:
             if not isinstance(entry, dict):
                 continue
-            url = str(entry.get("url") or "").strip()
+            url = resolve_search_url(str(entry.get("url") or "").strip())
             canonical = normalize_url(url)
             if not url or not canonical:
                 continue
@@ -758,16 +850,22 @@ class SourceDiscoveryEngine:
         max_results: int = 4,
         sub_question: str | None = None,
     ) -> list[DiscoveredSource]:
-        response = await self._request_with_retry(
-            "GET",
-            self.SEMANTIC_SCHOLAR_URL,
-            headers={"User-Agent": "SynaphexResearchBot/0.2"},
-            params={
-                "query": query,
-                "limit": max_results,
-                "fields": "title,abstract,url,year,publicationDate,authors,venue,openAccessPdf,externalIds",
-            },
-        )
+        async with self._s2_lock:
+            now = asyncio.get_running_loop().time()
+            elapsed = now - self._last_s2_ts
+            if elapsed < 1.05:
+                await asyncio.sleep(1.05 - elapsed)
+            self._last_s2_ts = asyncio.get_running_loop().time()
+            response = await self._request_with_retry(
+                "GET",
+                self.SEMANTIC_SCHOLAR_URL,
+                headers={"User-Agent": "SynaphexResearchBot/0.2"},
+                params={
+                    "query": query,
+                    "limit": max_results,
+                    "fields": "title,abstract,url,year,publicationDate,authors,venue,openAccessPdf,externalIds",
+                },
+            )
         if response is None:
             return []
 
@@ -825,6 +923,204 @@ class SourceDiscoveryEngine:
                     publisher=venue,
                     provider="semantic_scholar",
                     domain=extract_domain(url) or "semanticscholar.org",
+                    sub_question=sub_question,
+                )
+            )
+        return items
+
+    @staticmethod
+    def _reconstruct_openalex_abstract(inv_index: Any) -> str:
+        if not isinstance(inv_index, dict) or not inv_index:
+            return ""
+        positions: list[tuple[int, str]] = []
+        for word, idxs in inv_index.items():
+            if not isinstance(idxs, list):
+                continue
+            for pos in idxs:
+                if isinstance(pos, int):
+                    positions.append((pos, str(word)))
+        if not positions:
+            return ""
+        positions.sort(key=lambda item: item[0])
+        return " ".join(word for _, word in positions)
+
+    async def search_openalex(
+        self,
+        query: str,
+        max_results: int = 4,
+        sub_question: str | None = None,
+    ) -> list[DiscoveredSource]:
+        """Search OpenAlex for peer-reviewed papers, DOIs, authors, and abstracts."""
+        response = await self._request_with_retry(
+            "GET",
+            self.OPENALEX_API_URL,
+            headers={"User-Agent": "SynaphexResearchBot/0.2"},
+            params={
+                "search": query,
+                "per-page": max_results,
+                "filter": "has_abstract:true",
+            },
+        )
+        if response is None:
+            return []
+
+        try:
+            body = response.json()
+        except ValueError:
+            return []
+
+        raw_works = body.get("results", [])
+        if not isinstance(raw_works, list):
+            return []
+
+        items: list[DiscoveredSource] = []
+        for work in raw_works:
+            if not isinstance(work, dict):
+                continue
+            primary_loc = work.get("primary_location") or {}
+            source_info = primary_loc.get("source") or {} if isinstance(primary_loc, dict) else {}
+            landing = (
+                primary_loc.get("landing_page_url")
+                if isinstance(primary_loc, dict)
+                else None
+            )
+            doi = str(work.get("doi") or "").strip()
+            url = str(landing or doi or work.get("id") or "").strip()
+            canonical = normalize_url(url)
+            if not url or not canonical:
+                continue
+
+            title = str(work.get("title") or url).strip()
+            abstract = self._reconstruct_openalex_abstract(work.get("abstract_inverted_index"))
+            if not abstract:
+                continue
+
+            authorships = work.get("authorships") or []
+            author_names = [
+                str((a.get("author") or {}).get("display_name") or "").strip()
+                for a in authorships
+                if isinstance(a, dict)
+            ]
+            author_names = [a for a in author_names if a]
+            author_str = (
+                ", ".join(author_names[:4]) + (" et al." if len(author_names) > 4 else "")
+                if author_names
+                else None
+            )
+            venue = str(source_info.get("display_name") or "").strip() or "OpenAlex"
+            pub_date = work.get("publication_date") or work.get("publication_year")
+
+            items.append(
+                DiscoveredSource(
+                    url=url,
+                    canonical_url=canonical,
+                    title=title,
+                    snippet=abstract[:400],
+                    content=abstract,
+                    source_category="academic",
+                    published_date=pub_date,
+                    author=author_str,
+                    publisher=venue,
+                    organization=venue,
+                    provider="openalex",
+                    domain=extract_domain(url) or "openalex.org",
+                    sub_question=sub_question,
+                )
+            )
+        return items
+
+    async def search_crossref(
+        self,
+        query: str,
+        max_results: int = 4,
+        sub_question: str | None = None,
+    ) -> list[DiscoveredSource]:
+        """Search Crossref REST API for peer-reviewed journal articles and conference papers."""
+        response = await self._request_with_retry(
+            "GET",
+            self.CROSSREF_API_URL,
+            headers={"User-Agent": "SynaphexResearchBot/0.2"},
+            params={
+                "query": query,
+                "rows": max_results,
+                "select": "DOI,title,author,published-print,published-online,container-title,publisher,abstract,URL",
+            },
+        )
+        if response is None:
+            return []
+
+        try:
+            body = response.json()
+        except ValueError:
+            return []
+
+        message = body.get("message") or {}
+        raw_items = message.get("items", [])
+        if not isinstance(raw_items, list):
+            return []
+
+        items: list[DiscoveredSource] = []
+        for entry in raw_items:
+            if not isinstance(entry, dict):
+                continue
+            doi = str(entry.get("DOI") or "").strip()
+            url = str(entry.get("URL") or (f"https://doi.org/{doi}" if doi else "")).strip()
+            canonical = normalize_url(url)
+            if not url or not canonical:
+                continue
+
+            raw_titles = entry.get("title") or []
+            title = str(raw_titles[0]).strip() if isinstance(raw_titles, list) and raw_titles else url
+            raw_abstract = re.sub(r"<[^>]+>", " ", str(entry.get("abstract") or "")).strip()
+            raw_abstract = " ".join(raw_abstract.split())
+            if len(raw_abstract) < 40:
+                continue
+
+            raw_authors = entry.get("author") or []
+            author_names = [
+                " ".join(
+                    part for part in [str(a.get("given") or "").strip(), str(a.get("family") or "").strip()] if part
+                )
+                for a in raw_authors
+                if isinstance(a, dict)
+            ]
+            author_names = [a for a in author_names if a]
+            author_str = (
+                ", ".join(author_names[:4]) + (" et al." if len(author_names) > 4 else "")
+                if author_names
+                else None
+            )
+
+            containers = entry.get("container-title") or []
+            venue = (
+                str(containers[0]).strip()
+                if isinstance(containers, list) and containers
+                else str(entry.get("publisher") or "").strip() or "Crossref"
+            )
+            pub_date = None
+            for date_key in ("published-print", "published-online"):
+                date_parts = ((entry.get(date_key) or {}).get("date-parts") or [[]])[0]
+                if isinstance(date_parts, list) and date_parts:
+                    year = date_parts[0]
+                    month = date_parts[1] if len(date_parts) > 1 else 1
+                    day = date_parts[2] if len(date_parts) > 2 else 1
+                    pub_date = f"{int(year):04d}-{int(month):02d}-{int(day):02d}"
+                    break
+
+            items.append(
+                DiscoveredSource(
+                    url=url,
+                    canonical_url=canonical,
+                    title=title,
+                    snippet=raw_abstract[:400],
+                    content=raw_abstract,
+                    source_category="academic",
+                    published_date=pub_date,
+                    author=author_str,
+                    publisher=venue,
+                    organization=venue,
+                    provider="crossref",
+                    domain=extract_domain(url) or "doi.org",
                     sub_question=sub_question,
                 )
             )

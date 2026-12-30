@@ -80,6 +80,19 @@ def parse_published_date(value: Any) -> datetime | None:
         return None
 
 
+def credibility_tier_for_score(score_100: float) -> str:
+    """Map a 0-100 credibility score to a human-readable quality tier."""
+    if score_100 >= 90:
+        return "Excellent"
+    if score_100 >= 75:
+        return "Strong"
+    if score_100 >= 60:
+        return "Acceptable"
+    if score_100 >= 40:
+        return "Weak"
+    return "Unreliable"
+
+
 class DiscoveredSource(BaseModel):
     """Normalized source metadata returned by SourceDiscoveryEngine."""
 
@@ -92,10 +105,17 @@ class DiscoveredSource(BaseModel):
     published_date: datetime | None = None
     author: str | None = None
     publisher: str | None = None
+    organization: str | None = None
     provider: str = "web"
     domain: str = ""
     source_type: Literal["web", "document"] = "web"
+    document_type: Literal["external", "user_document", "internal_system", "agent_output"] = "external"
     sub_question: str | None = None
+    main_findings: list[str] = Field(default_factory=list)
+    supporting_evidence: list[str] = Field(default_factory=list)
+    relevant_statistics: list[str] = Field(default_factory=list)
+    research_limitations: list[str] = Field(default_factory=list)
+    syndication_group: str | None = None
 
     @field_validator("url", "title", mode="before")
     @classmethod
@@ -107,7 +127,7 @@ class DiscoveredSource(BaseModel):
     def _strip_optional_strings(cls, value: Any) -> str:
         return str(value or "").strip()
 
-    @field_validator("author", "publisher", "sub_question", mode="before")
+    @field_validator("author", "publisher", "organization", "sub_question", "syndication_group", mode="before")
     @classmethod
     def _normalize_nullable_strings(cls, value: Any) -> str | None:
         if value is None:
@@ -132,6 +152,8 @@ class DiscoveredSource(BaseModel):
             self.snippet = self.content[:400].strip()
         if not self.provider:
             self.provider = "web"
+        if not self.organization and self.publisher:
+            self.organization = self.publisher
         return self
 
     @property
@@ -163,7 +185,7 @@ class CredibilityDimensionScore(BaseModel):
 
 
 class CredibilityBreakdown(BaseModel):
-    """Structured 6-dimension credibility profile for an accepted source."""
+    """Structured credibility profile for an accepted source."""
 
     authority: CredibilityDimensionScore
     relevance: CredibilityDimensionScore
@@ -171,11 +193,18 @@ class CredibilityBreakdown(BaseModel):
     evidence: CredibilityDimensionScore
     transparency: CredibilityDimensionScore
     independence: CredibilityDimensionScore
+    methodology_transparency: CredibilityDimensionScore | None = None
+    conflict_of_interest: CredibilityDimensionScore | None = None
 
 
 class CredibleSource(EvaluatedSource):
-    """Accepted source enriched with 6-dimension credibility evaluation."""
+    """Accepted source enriched with credibility evaluation (0-100 & normalized 0-1)."""
 
     credibility_score: float = Field(ge=0.0, le=1.0)
+    credibility_score_100: int = Field(default=0, ge=0, le=100)
+    credibility_tier: str = "Acceptable"
     credibility: CredibilityBreakdown
     credibility_summary: str
+    credibility_note: str = (
+        "Source credibility evaluates publisher/methodology quality, not individual claim truth."
+    )
